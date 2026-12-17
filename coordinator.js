@@ -389,19 +389,19 @@ export class TreeCoordinator {
     return run;
   }
 
-  async #ensureHydrated(treeId) {
+  async #ensureHydrated(treeId, initialSeq = null) {
     if (this.#index && this.#treeId === treeId) return this.#index;
-    const seq = await S.treeSeq(this.env.DB, treeId);
+    const seq = Number.isInteger(initialSeq) ? initialSeq : await S.treeSeq(this.env.DB, treeId);
     const rows = await S.entityRows(this.env.DB, treeId);
     this.#index = ValidationIndex.fromRows(seq, rows);
     this.#treeId = treeId;
     return this.#index;
   }
 
-  commit({ treeId, user, message, ops, now }) {
+  commit({ treeId, treeSeq, user, message, ops, now }) {
     return this.#serialize(async () => {
       for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
-        const index = await this.#ensureHydrated(treeId);
+        const index = await this.#ensureHydrated(treeId, attempt === 0 ? treeSeq : null);
         const { revs, deletedPersonIds } = index.prepare(ops, user?.id);
 
         if (deletedPersonIds.length > 0) {

@@ -33,6 +33,7 @@ const MINUTE = 60_000, DAY = 86_400_000;
 const SESSION_MS = 30 * DAY, LOGIN_MS = 15 * MINUTE;
 const LOGINS_PER_WINDOW = 3;
 const PAGE = 500;
+const SHARED_TREE_ID = 'human';
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'];
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -147,6 +148,7 @@ async function commit(c) {
   const message = str(c.body.message || 'Edit', 'message', 1, 200);
   return coordinatorRequest(c.env, c.tree.id, '/commit', 'POST', {
     treeId: c.tree.id,
+    treeSeq: c.tree.seq,
     user: c.user,
     message,
     ops: c.body.ops,
@@ -200,7 +202,7 @@ async function addComment(c) {
 }
 
 async function ownComment(c) {
-  const note = await S.comment(c.env.DB, c.tree.id, c.params.id);
+  const note = 'comment' in c ? c.comment : await S.comment(c.env.DB, c.tree.id, c.params.id);
   if (!note || note.deleted_at) throw new HttpError(404, 'That comment no longer exists');
   if (note.user_id !== c.user.id) {
     throw new HttpError(403, 'Only the person who wrote this comment can change it');
@@ -284,18 +286,20 @@ const ROUTES = [
   ['GET', '/api/me', me, 'user'],
   ['PATCH', '/api/me', renameMe, 'user'],
   ['GET', '/api/places', places, 'user'],
-  ['GET', '/api/tree', getTree, 'public'],
-  ['POST', '/api/tree/changesets', commit, 'user'],
-  ['GET', '/api/tree/log', log, 'public'],
-  ['GET', '/api/tree/changes', changes, 'public'],
-  ['GET', '/api/tree/comments', listComments, 'public'],
-  ['POST', '/api/tree/comments', addComment, 'user'],
-  ['PATCH', '/api/tree/comments/:id', editComment, 'user'],
-  ['DELETE', '/api/tree/comments/:id', deleteComment, 'user'],
-  ['POST', '/api/tree/media', uploadMedia, 'user'],
-  ['GET', '/api/tree/media/:id', getMedia, 'public'],
-].map(([method, path, handler, access]) => ({
+  ['GET', '/api/tree', getTree, 'public', { tree: 'seq' }],
+  ['POST', '/api/tree/changesets', commit, 'user', { tree: 'seq' }],
+  ['GET', '/api/tree/log', log, 'public', { tree: 'id' }],
+  ['GET', '/api/tree/changes', changes, 'public', { tree: 'id' }],
+  ['GET', '/api/tree/comments', listComments, 'public', { tree: 'id' }],
+  ['POST', '/api/tree/comments', addComment, 'user', { tree: 'id' }],
+  ['PATCH', '/api/tree/comments/:id', editComment, 'user', { tree: 'id', comment: true }],
+  ['DELETE', '/api/tree/comments/:id', deleteComment, 'user', { tree: 'id', comment: true }],
+  ['POST', '/api/tree/media', uploadMedia, 'user', { tree: 'id' }],
+  ['GET', '/api/tree/media/:id', getMedia, 'public', { tree: 'id' }],
+].map(([method, path, handler, access, opts = {}]) => ({
   method, handler, access,
+  tree: opts.tree || null,
+  comment: Boolean(opts.comment),
   pattern: new RegExp('^' + path.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'),
 }));
 
@@ -316,15 +320,27 @@ async function handle(req, env) {
     });
     if (!c.body || typeof c.body !== 'object' || Array.isArray(c.body)) throw new HttpError(400, 'Send a JSON object');
   }
-  if (route.access !== 'public') {
-    const token = cookie(req, 'sid');
-    c.user = token && (await S.sessionUser(env.DB, await hash(token), c.now));
+  const needsUser = route.access !== 'public';
+  const token = needsUser ? cookie(req, 'sid') : null;
+  if (needsUser && !token) throw new HttpError(401, 'Sign in to continue');
+  const tokenHash = token ? await hash(token) : null;
+
+  const userPromise = tokenHash ? S.sessionUser(env.DB, tokenHash, c.now) : null;
+  const treePromise = route.tree === 'seq' ? S.sharedTree(env.DB) : null;
+  const commentPromise = route.comment ? S.comment(env.DB, SHARED_TREE_ID, c.params.id) : null;
+
+  const [user, tree, note] = await Promise.all([userPromise, treePromise, commentPromise]);
+  if (needsUser) {
+    c.user = user;
     if (!c.user) throw new HttpError(401, 'Sign in to continue');
   }
-  if (url.pathname === '/api/tree' || url.pathname.startsWith('/api/tree/')) {
-    c.tree = await S.sharedTree(env.DB);
+  if (route.tree === 'seq') {
+    c.tree = tree;
     if (!c.tree) throw new HttpError(503, 'The shared tree is not ready');
+  } else if (route.tree === 'id') {
+    c.tree = { id: SHARED_TREE_ID };
   }
+  if (route.comment) c.comment = note;
   return route.handler(c);
 }
 

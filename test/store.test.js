@@ -34,3 +34,29 @@ test('new and migrated media use their stored object keys', async () => {
   assert.equal(await S.getMedia(db, bucket, 'human', 'missing'), null);
   assert.ok(objects.has('trees/human/media/photo'));
 });
+
+test('userByEmail upserts new and existing users in a single D1 query', async () => {
+  const base = database();
+  let queries = 0;
+  const db = {
+    prepare(sql) {
+      const stmt = base.prepare(sql);
+      return {
+        bind(...values) { stmt.bind(...values); return this; },
+        first() { queries++; return stmt.first(); },
+        all() { queries++; return stmt.all(); },
+        run() { queries++; return stmt.run(); },
+      };
+    },
+  };
+
+  const created = await S.userByEmail(db, 'ada@example.com', 'u1', 100);
+  assert.deepEqual({ ...created }, { id: 'u1', email: 'ada@example.com', name: '' });
+  assert.equal(queries, 1);
+
+  await S.setUserName(base, 'u1', 'Ada Lovelace');
+  queries = 0;
+  const existing = await S.userByEmail(db, 'ada@example.com', 'u2', 200);
+  assert.deepEqual({ ...existing }, { id: 'u1', email: 'ada@example.com', name: 'Ada Lovelace' });
+  assert.equal(queries, 1);
+});
