@@ -194,20 +194,29 @@ export function relationshipDistances(state, focus) {
   const person = state.entities.get(focus);
   if (!isLive(person) || person.kind !== 'person') return distances;
   const { parents, children, partners } = relatives(state);
+  const groups = [parents, children, partners];
   const queue = [focus];
   distances.set(focus, 0);
   for (const id of queue) {
-    const neighbors = [...(parents.get(id) || []), ...(children.get(id) || []), ...(partners.get(id) || [])];
-    for (const next of neighbors) {
-      if (distances.has(next.id)) continue;
-      distances.set(next.id, distances.get(id) + 1);
-      queue.push(next.id);
+    const nextDistance = distances.get(id) + 1;
+    for (const group of groups) {
+      const neighbors = group.get(id);
+      if (!neighbors) continue;
+      for (const next of neighbors) {
+        if (distances.has(next.id)) continue;
+        distances.set(next.id, nextDistance);
+        queue.push(next.id);
+      }
     }
   }
   return distances;
 }
 
+const relativesCache = new WeakMap();
+
 export function relatives(state) {
+  const cached = relativesCache.get(state);
+  if (cached) return cached;
   const parents = new Map(), children = new Map(), partners = new Map();
   const push = (m, k, v) => (m.has(k) ? m.get(k).push(v) : m.set(k, [v]));
   for (const e of state.entities.values()) {
@@ -220,7 +229,9 @@ export function relatives(state) {
       push(partners, e.data.b, { edge: e.id, id: e.data.a, type: e.data.type });
     }
   }
-  return { parents, children, partners };
+  const result = { parents, children, partners };
+  relativesCache.set(state, result);
+  return result;
 }
 
 // Ops linking `from` to `to` as dir ('parent' | 'child' | 'partner') of `from`. `to` may be a
