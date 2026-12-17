@@ -25,9 +25,7 @@ export function fromRows(seq, rows) {
   return { seq, entities: new Map(rows.map((r) => [r.id, r])) };
 }
 
-// cs: { seq, ops: [{ entity_id, kind, rev, data, deleted }] }
-export function apply(state, cs) {
-  const entities = new Map(state.entities);
+function applyInto(entities, cs) {
   for (const op of cs.ops) {
     const prev = entities.get(op.entity_id);
     if (prev && prev.rev >= op.rev) continue; // already have this or a newer version
@@ -42,6 +40,12 @@ export function apply(state, cs) {
       seq: cs.seq,
     });
   }
+}
+
+// cs: { seq, ops: [{ entity_id, kind, rev, data, deleted }] }
+export function apply(state, cs) {
+  const entities = new Map(state.entities);
+  applyInto(entities, cs);
   return { seq: Math.max(state.seq, cs.seq), entities };
 }
 
@@ -265,6 +269,7 @@ export function revertOps(current, target, ids) {
 
 // Random access into a changeset log: at(i) is the tree after the first i changesets.
 export class Replayer {
+  #last = null;
   constructor(log = []) {
     this.log = [];
     this.keyframes = [emptyState()];
@@ -283,13 +288,24 @@ export class Replayer {
   }
   at(i) {
     const n = Math.max(0, Math.min(i, this.log.length));
+    if (this.#last && this.#last.index === n) return this.#last.state;
     const k = Math.min(Math.floor(n / KEYFRAME_EVERY), this.keyframes.length - 1);
-    return this.#build(this.keyframes[k], k * KEYFRAME_EVERY, n);
+    const kfIndex = k * KEYFRAME_EVERY;
+    const useCached = this.#last && this.#last.index < n && this.#last.index > kfIndex;
+    const state = this.#build(useCached ? this.#last.state : this.keyframes[k], useCached ? this.#last.index : kfIndex, n);
+    this.#last = { index: n, state };
+    return state;
   }
   #build(state, from, to) {
-    let s = state;
-    for (let i = from; i < to; i++) s = apply(s, this.log[i]);
-    return s;
+    if (from >= to) return state;
+    const entities = new Map(state.entities);
+    let seq = state.seq;
+    for (let i = from; i < to; i++) {
+      const cs = this.log[i];
+      applyInto(entities, cs);
+      if (cs.seq > seq) seq = cs.seq;
+    }
+    return { seq, entities };
   }
 }
 

@@ -94,3 +94,98 @@ test('no-op edits are rejected and stale edits cannot replace newer data', () =>
   assert.equal(older.entities.get('a').data.given, 'A');
   assert.equal(older.entities.get('a').created_by, 'alice');
 });
+
+function makeReplayLog(count) {
+  const log = [];
+  const revs = new Map();
+  for (let i = 1; i <= count; i++) {
+    const id = i % 7 === 0 && i > 7 ? `p${i - 7}` : `p${i}`;
+    const rev = (revs.get(id) || 0) + 1;
+    revs.set(id, rev);
+    const deleted = i % 29 === 0 ? 1 : 0;
+    log.push({
+      seq: i * 2,
+      user_id: i % 2 === 0 ? 'alice' : 'bob',
+      ops: [{ entity_id: id, kind: 'person', rev, data: { given: `Name ${i}`, locked: false }, deleted }],
+    });
+  }
+  return log;
+}
+
+test('Replayer.at() matches sequential apply() across keyframe boundaries and keeps states immutable', () => {
+  const log = makeReplayLog(255);
+  const expected = [T.emptyState()];
+  for (const cs of log) expected.push(T.apply(expected[expected.length - 1], cs));
+
+  const replayer = new T.Replayer(log);
+  assert.equal(replayer.length, log.length);
+
+  // Forward stepping across keyframe boundaries (100, 200) and capturing snapshots
+  const snapshots = new Map();
+  for (const idx of [0, 1, 50, 99, 100, 101, 102, 150, 199, 200, 201, 254, 255]) {
+    const actual = replayer.at(idx);
+    assert.deepEqual(actual, expected[idx]);
+    snapshots.set(idx, {
+      ref: actual,
+      seq: actual.seq,
+      size: actual.entities.size,
+      entries: new Map(actual.entities),
+    });
+  }
+
+  // Repeated lookup returns exact matching state
+  assert.deepEqual(replayer.at(255), expected[255]);
+
+  // Backward seeks across and within keyframe intervals
+  for (const idx of [201, 200, 199, 150, 101, 100, 99, 42, 1, 0]) {
+    assert.deepEqual(replayer.at(idx), expected[idx]);
+  }
+
+  // Forward incremental stepping after backward seek
+  for (let idx = 101; idx <= 115; idx++) {
+    assert.deepEqual(replayer.at(idx), expected[idx]);
+  }
+
+  // Out-of-range indices clamp to [0, length]
+  assert.deepEqual(replayer.at(-10), expected[0]);
+  assert.deepEqual(replayer.at(9999), expected[log.length]);
+
+  // Earlier returned states were never mutated by later at() calls
+  for (const [idx, snap] of snapshots) {
+    assert.equal(snap.ref.seq, snap.seq);
+    assert.equal(snap.ref.entities.size, snap.size);
+    assert.deepEqual(snap.ref.entities, snap.entries);
+    assert.deepEqual(snap.ref, expected[idx]);
+  }
+});
+
+test('Replayer.push() keeps cache consistent on new changesets, keyframes, and duplicate seqs', () => {
+  const log = makeReplayLog(198);
+  const replayer = new T.Replayer(log);
+
+  const before = replayer.at(198);
+  const beforeEntries = new Map(before.entities);
+
+  // Duplicate / older seq must be ignored
+  replayer.push({ seq: log[log.length - 1].seq, user_id: 'bob', ops: [{ entity_id: 'dup', kind: 'person', rev: 1, data: { given: 'Dup' }, deleted: 0 }] });
+  replayer.push({ seq: 1, user_id: 'bob', ops: [{ entity_id: 'old', kind: 'person', rev: 1, data: { given: 'Old' }, deleted: 0 }] });
+  assert.equal(replayer.length, 198);
+  assert.equal(replayer.at(198).entities.has('dup'), false);
+
+  // Pushing across the 200-changeset keyframe boundary
+  const extra1 = { seq: 1000, user_id: 'alice', ops: [{ entity_id: 'extra1', kind: 'person', rev: 1, data: { given: 'Extra 1' }, deleted: 0 }] };
+  const extra2 = { seq: 1002, user_id: 'alice', ops: [{ entity_id: 'extra2', kind: 'person', rev: 1, data: { given: 'Extra 2' }, deleted: 0 }] };
+  const extra3 = { seq: 1004, user_id: 'alice', ops: [{ entity_id: 'extra3', kind: 'person', rev: 1, data: { given: 'Extra 3' }, deleted: 0 }] };
+  replayer.push(extra1);
+  assert.equal(replayer.at(199).entities.get('extra1').data.given, 'Extra 1');
+  replayer.push(extra2);
+  replayer.push(extra3);
+
+  let expected = before;
+  for (const cs of [extra1, extra2, extra3]) expected = T.apply(expected, cs);
+  assert.deepEqual(replayer.at(201), expected);
+  assert.deepEqual(replayer.at(200), T.apply(T.apply(before, extra1), extra2));
+  assert.deepEqual(replayer.at(198).entities, beforeEntries);
+  assert.deepEqual(before.entities, beforeEntries);
+});
+
