@@ -1044,22 +1044,32 @@ async function resizeImage(file) {
 
 // Text date field (mm/dd/yyyy, mm/yyyy or yyyy) with a calendar button for exact dates.
 function dateField(name, label, value) {
-  const text = h('input', { name, value: usDate(value), placeholder: 'mm/dd/yyyy', inputmode: 'numeric', autocomplete: 'off' });
-  const picker = h('input', { type: 'date', class: 'picker', tabindex: -1, 'aria-hidden': 'true',
-    onchange: () => { text.value = usDate(picker.value); text.dispatchEvent(new Event('input')); } });
-  const hint = h('span', { class: 'hint' }, 'Just the year is fine if that’s all you know.');
-  text.addEventListener('blur', () => {
+  const inputId = `field-${name}`;
+  const hintId = `${inputId}-hint`;
+  const defaultHint = 'Just the year is fine if that’s all you know.';
+  const text = h('input', { id: inputId, name, value: usDate(value), placeholder: 'mm/dd/yyyy', inputmode: 'numeric', autocomplete: 'off', 'aria-describedby': hintId });
+  const hint = h('span', { id: hintId, class: 'hint', 'aria-live': 'polite' }, defaultHint);
+  const validate = () => {
     const ok = parseDate(text.value) !== null;
     text.setAttribute('aria-invalid', String(!ok));
-    hint.textContent = ok ? 'Just the year is fine if that’s all you know.' : 'Use mm/dd/yyyy, mm/yyyy or just the year.';
+    hint.textContent = ok ? defaultHint : 'Use mm/dd/yyyy, mm/yyyy or just the year.';
     hint.classList.toggle('error', !ok);
+    return ok;
+  };
+  text._validateDate = validate;
+  text.addEventListener('blur', validate);
+  text.addEventListener('input', () => {
+    if (text.getAttribute('aria-invalid') === 'true' && parseDate(text.value) !== null) validate();
   });
+  const picker = h('input', { type: 'date', class: 'picker', tabindex: -1, 'aria-hidden': 'true',
+    onchange: () => { text.value = usDate(picker.value); text.dispatchEvent(new Event('input')); } });
   const open = () => {
     const iso = parseDate(text.value);
     picker.value = iso && iso.length === 10 ? iso : '';
     picker.showPicker?.();
   };
-  return h('label', { class: 'field' }, label,
+  return h('fieldset', { class: 'field' },
+    h('legend', {}, h('label', { for: inputId }, label)),
     h('div', { class: 'with-button' }, text, picker,
       h('button', { type: 'button', class: 'icon-btn', 'aria-label': `Pick ${label.toLowerCase()} date from a calendar`, onclick: open }, svgIcon(CALENDAR))),
     hint);
@@ -1068,10 +1078,13 @@ const CALENDAR = 'M7 2v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2
 
 // Free-text place with Town, State, Country suggestions as you type.
 function placeField(name, label, value) {
+  const inputId = `field-${name}`;
+  const labelId = `${inputId}-label`;
   const listId = `${name}-options`;
-  const input = h('input', { name, value: value || '', autocomplete: 'off', placeholder: 'Town, state, country',
+  const labelEl = h('label', { id: labelId, for: inputId }, label);
+  const input = h('input', { id: inputId, name, value: value || '', autocomplete: 'off', placeholder: 'Town, state, country',
     role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': listId });
-  const list = h('ul', { class: 'suggest', id: listId, role: 'listbox', hidden: true });
+  const list = h('ul', { class: 'suggest', id: listId, role: 'listbox', 'aria-labelledby': labelId, hidden: true });
   let items = [], active = -1, timer, seq = 0;
   const show = (places) => {
     items = places;
@@ -1106,7 +1119,7 @@ function placeField(name, label, value) {
     else if (ev.key === 'Escape') { ev.preventDefault(); show([]); }
   });
   input.addEventListener('blur', () => show([]));
-  return h('label', { class: 'field place' }, label, input, list);
+  return h('div', { class: 'field place' }, labelEl, input, list);
 }
 
 function formView() {
@@ -1144,11 +1157,32 @@ function formView() {
   const title = f.type === 'edit' ? `Edit ${nameOf(subject)}` : f.relation === 'first' ? 'Add a person'
     : `Add a ${f.relation} for ${nameOf(subject)}`;
   const submitLabel = f.type === 'edit' ? 'Save changes' : 'Add to tree';
+  const nameErrorId = 'person-name-error';
+  const nameError = h('p', { id: nameErrorId, class: 'error', role: 'alert', hidden: true });
+  const nameFields = ['given', 'surname', 'nickname'];
+  const clearNameError = () => {
+    if (nameError.hidden) return;
+    nameError.textContent = '';
+    nameError.hidden = true;
+    for (const k of nameFields) {
+      form.elements[k].removeAttribute('aria-invalid');
+      form.elements[k].removeAttribute('aria-describedby');
+    }
+  };
+  const showNameError = (msg) => {
+    nameError.textContent = msg;
+    nameError.hidden = false;
+    for (const k of nameFields) {
+      form.elements[k].setAttribute('aria-invalid', 'true');
+      form.elements[k].setAttribute('aria-describedby', nameErrorId);
+    }
+  };
   const form = h('form', { class: 'stack', onsubmit: (ev) => { ev.preventDefault(); savePerson(form, subject); } },
     h('h2', {}, title),
     relation,
-    h('div', { class: 'grid2' }, input('given', 'First name', { autocomplete: 'off' }), input('surname', 'Last name', { autocomplete: 'off' })),
-    input('nickname', 'Nickname', { autocomplete: 'off', placeholder: 'What the family called them, if different' }),
+    h('div', { class: 'grid2' }, input('given', 'First name', { autocomplete: 'off', oninput: clearNameError }), input('surname', 'Last name', { autocomplete: 'off', oninput: clearNameError })),
+    input('nickname', 'Nickname', { autocomplete: 'off', placeholder: 'What the family called them, if different', oninput: clearNameError }),
+    nameError,
     dateField('birth', 'Born', base.birth),
     placeField('birth_place', 'Birthplace', base.birth_place),
     h('details', { class: 'more', open: f.type === 'edit' }, h('summary', {}, 'More details'),
@@ -1159,6 +1193,8 @@ function formView() {
         h('label', { class: 'field' }, 'Notes', h('textarea', { name: 'notes', maxlength: 4000, value: base.notes || '' })),
         h('label', { class: 'field' }, base.photo ? 'Replace photo' : 'Photo', photo))),
     h('div', { class: 'row' }, h('button', { class: 'btn', 'data-submit': true }, submitLabel), h('button', { class: 'btn quiet', type: 'button', onclick: () => { V.form = null; renderPanel(); } }, 'Cancel')));
+  form._showNameError = showNameError;
+  form._clearNameError = clearNameError;
   queueMicrotask(() => form.elements.given.focus());
   return form;
 }
@@ -1169,9 +1205,20 @@ async function savePerson(form, subject) {
   const data = { ...(f.type === 'edit' ? subject.data : {}), ...Object.fromEntries(fields.map((k) => [k, el[k].value])) };
   for (const k of ['birth', 'death']) {
     data[k] = parseDate(el[k].value);
-    if (data[k] === null) { el[k].focus(); return toast('Enter dates as mm/dd/yyyy, mm/yyyy or just the year', 'error'); }
+    el[k]._validateDate?.();
+    if (data[k] === null) {
+      const details = el[k].closest('details');
+      if (details) details.open = true;
+      el[k].focus();
+      return toast('Enter dates as mm/dd/yyyy, mm/yyyy or just the year', 'error');
+    }
   }
-  if (!T.displayName(data)) return toast('Enter at least a first name, nickname or last name', 'error');
+  if (!T.displayName(data)) {
+    form._showNameError?.('Enter at least a first name, nickname or last name.');
+    el.given.focus();
+    return toast('Enter at least a first name, nickname or last name', 'error');
+  }
+  form._clearNameError?.();
   button.disabled = true;
   try {
     const file = el.photo.files[0];
