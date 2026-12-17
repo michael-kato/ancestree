@@ -15,26 +15,40 @@ export function pathPoints(path,curveSteps=64){
  }
  return result;
 }
-const cross=(a,b)=>a[0]*b[1]-a[1]*b[0];
 function intersection(a,b,c,d,ignoreShared){
- const u=[b[0]-a[0],b[1]-a[1]],v=[d[0]-c[0],d[1]-c[1]],w=[c[0]-a[0],c[1]-a[1]],den=cross(u,v);
+ const ux=b[0]-a[0],uy=b[1]-a[1],vx=d[0]-c[0],vy=d[1]-c[1],wx=c[0]-a[0],wy=c[1]-a[1],den=ux*vy-uy*vx;
  if(Math.abs(den)<1e-8){
   if(ignoreShared)return null;
-  const length=Math.hypot(...u);
-  if(length<1e-8||Math.abs(cross(w,u))/length>1e-7)return null;
-  const project=p=>((p[0]-a[0])*u[0]+(p[1]-a[1])*u[1])/length;
-  const projections=[project(c),project(d)].sort((x,y)=>x-y);
-  const lo=Math.max(0,projections[0]),hi=Math.min(length,projections[1]);
+  const length=Math.hypot(ux,uy);
+  if(length<1e-8||Math.abs(wx*uy-wy*ux)/length>1e-7)return null;
+  const pc=((c[0]-a[0])*ux+(c[1]-a[1])*uy)/length;
+  const pd=((d[0]-a[0])*ux+(d[1]-a[1])*uy)/length;
+  const lo=Math.max(0,pc<pd?pc:pd),hi=Math.min(length,pc>pd?pc:pd);
   if(hi-lo<=1)return null;
   const t=(lo+hi)/(2*length);
-  return [a[0]+t*u[0],a[1]+t*u[1]];
+  return [a[0]+t*ux,a[1]+t*uy];
  }
- const t=cross(w,v)/den,s=cross(w,u)/den;
- return t>=-1e-8&&t<=1+1e-8&&s>=-1e-8&&s<=1+1e-8?[a[0]+t*u[0],a[1]+t*u[1]]:null;
+ const t=(wx*vy-wy*vx)/den,s=(wx*uy-wy*ux)/den;
+ return t>=-1e-8&&t<=1+1e-8&&s>=-1e-8&&s<=1+1e-8?[a[0]+t*ux,a[1]+t*uy]:null;
+}
+export function segmentPoints(curveSegments,curveSteps=64){
+ const result=[curveSegments[0][0]];
+ for(const controls of curveSegments){
+  if(controls.length===2)result.push(controls[1]);
+  else result.push(...bezierSamples(controls,curveSteps).slice(1));
+ }
+ return result;
 }
 function bounds(points) {
- const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
- return [Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)];
+ let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+ for(let i=0;i<points.length;i++){
+  const x=points[i][0],y=points[i][1];
+  if(x<minX)minX=x;
+  if(x>maxX)maxX=x;
+  if(y<minY)minY=y;
+  if(y>maxY)maxY=y;
+ }
+ return [minX,minY,maxX,maxY];
 }
 
 function intersects(a,b) {
@@ -49,21 +63,33 @@ function sharedDeparture(a,b,point) {
  return Math.hypot(first[0]-second[0],first[1]-second[1])<1e-6&&near(first)<1e-6;
 }
 
-export function traceLink(link,curveSteps){
- const samples=pathPoints(link.d,curveSteps);
- const segments=samples.slice(1).map((end,i)=>{
-  const start=samples[i];
-  return {start,end,bounds:bounds([start,end])};
- });
+export function traceLink(link,curveSteps,curveSegments=null){
+ const curves=curveSegments||link.curveSegments;
+ const samples=curves?segmentPoints(curves,curveSteps):pathPoints(link.d,curveSteps);
+ const segments=new Array(Math.max(0,samples.length-1));
+ for(let i=0;i<segments.length;i++){
+  const start=samples[i],end=samples[i+1];
+  segments[i]={
+   start,
+   end,
+   bounds:[
+    start[0]<end[0]?start[0]:end[0],
+    start[1]<end[1]?start[1]:end[1],
+    start[0]>end[0]?start[0]:end[0],
+    start[1]>end[1]?start[1]:end[1]
+   ]
+  };
+ }
  return {...link,family:link.family||`u:${link.parents.slice().sort().join('+')}`,samples,segments,bounds:bounds(samples)};
 }
 
-function visibleCrossing(a,b,nodes,siblings,point) {
+function visibleCrossing(a,b,nodes,siblings,point,nodeIndex) {
  if(!point||siblings&&sharedDeparture(a,b,point))return false;
+ if(nodeIndex)return !nodeIndex.coversPoint(point[0],point[1]);
  return !nodes.some(n=>Math.hypot(n.x-point[0],n.y-point[1])<=n.card.width/2+1);
 }
 
-export function pathCrossing(a,b,nodes,includeSiblingCrossings){
+export function pathCrossing(a,b,nodes,includeSiblingCrossings,nodeIndex=null){
  const siblings=a.family===b.family;
  if(siblings&&(!includeSiblingCrossings||!a.junction||!b.junction))return null;
  if(!intersects(a.bounds,b.bounds))return null;
@@ -72,7 +98,7 @@ export function pathCrossing(a,b,nodes,includeSiblingCrossings){
   for(const q of b.segments){
    if(!intersects(p.bounds,q.bounds))continue;
    const point=intersection(p.start,p.end,q.start,q.end,siblings);
-   if(visibleCrossing(a,b,nodes,siblings,point))return point;
+   if(visibleCrossing(a,b,nodes,siblings,point,nodeIndex))return point;
   }
  }
  return null;

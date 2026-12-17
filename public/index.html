@@ -68,7 +68,9 @@ a { color: inherit; }
 .btn:disabled { opacity: .5; cursor: default; }
 .link { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; justify-self: start; }
 
-label.field { display: grid; gap: var(--s1); font-size: 14px; font-weight: 600; color: var(--ink-soft); }
+.field { display: grid; gap: var(--s1); font-size: 14px; font-weight: 600; color: var(--ink-soft); }
+fieldset.field { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+fieldset.field > legend { padding: 0; margin-bottom: var(--s1); font-size: 14px; font-weight: 600; color: var(--ink-soft); }
 .field input, .field select, .field textarea, .composer textarea {
   width: 100%; padding: 9px 11px; border: 1.5px solid var(--rule); border-radius: 8px;
   background: var(--paper); color: var(--ink); font-weight: 400; font-size: 16px;
