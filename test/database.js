@@ -23,7 +23,7 @@ export function database({ legacy = false } = {}) {
       sqlite.exec('BEGIN');
       try {
         const results = [];
-        for (const statement of statements) results.push(await statement.run());
+        for (const statement of statements) results.push(await statement.all());
         sqlite.exec('COMMIT');
         return results;
       } catch (error) {

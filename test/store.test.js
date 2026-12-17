@@ -60,3 +60,64 @@ test('userByEmail upserts new and existing users in a single D1 query', async ()
   assert.deepEqual({ ...existing }, { id: 'u1', email: 'ada@example.com', name: 'Ada Lovelace' });
   assert.equal(queries, 1);
 });
+
+test('attribute-only edits on disjoint people commit without tree.seq contention', async () => {
+  const db = database();
+  await register(db, 'alice');
+  await register(db, 'bob');
+  const create = T.validate(T.emptyState(), [
+    { id: 'a', kind: 'person', base_rev: 0, data: { given: 'Alice' } },
+    { id: 'b', kind: 'person', base_rev: 0, data: { given: 'Bob' } },
+  ], 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 0, 'alice', 'Create', create, 0), 1);
+  const snapshot = T.fromRows(1, await S.entities(db, 'human'));
+  const editA = T.validate(snapshot, [{ id: 'a', base_rev: 1, data: { ...snapshot.entities.get('a').data, birth_place: 'Tokyo' } }], 'alice');
+  const editB = T.validate(snapshot, [{ id: 'b', base_rev: 1, data: { ...snapshot.entities.get('b').data, notes: 'Updated' } }], 'bob');
+  // Both read expectedSeq=1, yet both succeed with monotonic gap-free seq 2 and 3.
+  assert.equal(await S.writeChangeset(db, 'human', 1, 'alice', 'Edit A', editA, 1, { attributeOnly: true }), 2);
+  assert.equal(await S.writeChangeset(db, 'human', 1, 'bob', 'Edit B', editB, 2, { attributeOnly: true }), 3);
+  assert.equal(await S.treeSeq(db, 'human'), 3);
+  const current = T.fromRows(3, await S.entities(db, 'human'));
+  assert.equal(current.entities.get('a').data.birth_place, 'Tokyo');
+  assert.equal(current.entities.get('b').data.notes, 'Updated');
+  assert.deepEqual((await S.changesets(db, 'human', 0, 500)).map((c) => c.seq), [1, 2, 3]);
+});
+
+test('attribute-only edit racing against a concurrent lock fails per-entity rev check and rolls back cleanly', async () => {
+  const db = database();
+  await register(db, 'alice');
+  await register(db, 'bob');
+  const create = T.validate(T.emptyState(), [
+    { id: 'a', kind: 'person', base_rev: 0, data: { given: 'Alice' } },
+    { id: 'b', kind: 'person', base_rev: 0, data: { given: 'Bob' } },
+  ], 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 0, 'alice', 'Create', create, 0), 1);
+  const snapshot = T.fromRows(1, await S.entities(db, 'human'));
+  const lockA = T.validate(snapshot, [{ id: 'a', base_rev: 1, data: { ...snapshot.entities.get('a').data, locked: true } }], 'alice');
+  const staleAttr = T.validate(snapshot, [
+    { id: 'b', base_rev: 1, data: { ...snapshot.entities.get('b').data, notes: 'Should rollback' } },
+    { id: 'a', base_rev: 1, data: { ...snapshot.entities.get('a').data, given: 'Bad' } },
+  ], 'bob');
+  assert.equal(await S.writeChangeset(db, 'human', 1, 'alice', 'Lock', lockA, 1), 2);
+  assert.equal(await S.writeChangeset(db, 'human', 1, 'bob', 'Stale', staleAttr, 2, { attributeOnly: true }), null);
+  // tree.seq, changesets, and both entities are rolled back cleanly.
+  assert.equal(await S.treeSeq(db, 'human'), 2);
+  const current = T.fromRows(2, await S.entities(db, 'human'));
+  assert.equal(current.entities.get('a').data.locked, true);
+  assert.equal(current.entities.get('a').data.given, 'Alice');
+  assert.equal(current.entities.get('b').data.notes, '');
+  assert.equal(current.entities.get('b').rev, 1);
+  assert.deepEqual((await S.changesets(db, 'human', 0, 500)).map((c) => c.seq), [1, 2]);
+});
+
+test('comment writes advance comment_seq without touching tree.seq', async () => {
+  const db = database();
+  await register(db, 'alice');
+  assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 0, comment_seq: 0 });
+  await S.addComment(db, 'human', { id: 'c1', target_id: null, parent_id: null, user_id: 'alice', body: 'Hello', created_at: 1 });
+  assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 0, comment_seq: 1 });
+  await S.editComment(db, 'human', 'c1', 'Edited', 2);
+  assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 0, comment_seq: 2 });
+  await S.deleteComment(db, 'human', 'c1', 3);
+  assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 0, comment_seq: 3 });
+});

@@ -372,8 +372,10 @@ test('concurrency: parallel disjoint edits and comments commit sequentially with
     assert.equal(res.status, 201, `expected 201, got ${res.status}: ${await res.clone().text()}`);
   }
 
-  // Verify final seq is 1 (seed) + 25 (edits) + 5 (comments) = 31 with no gaps or lost writes.
-  assert.equal(await S.treeSeq(db, 'human'), 31);
+  // Verify final seq is 1 (seed) + 25 (edits) = 26 and comment_seq is 5 with no gaps or lost writes.
+  const tree = await S.sharedTree(db);
+  assert.equal(tree.seq, 26);
+  assert.equal(tree.comment_seq, 5);
   const snapshot = await S.entities(db, 'human');
   for (let i = 0; i < 25; i++) {
     const p = snapshot.find((e) => e.id === `p${i}`);

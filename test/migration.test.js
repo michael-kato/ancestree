@@ -6,6 +6,7 @@ import * as T from '../public/tree.js';
 import * as S from '../store.js';
 
 const migration = readFileSync(new URL('../migrations/0003_shared_tree.sql', import.meta.url), 'utf8');
+const commentSeqMigration = readFileSync(new URL('../migrations/0004_comment_seq.sql', import.meta.url), 'utf8');
 
 test('migration combines trees without losing people, revisions, comments or stored media', async () => {
   const db = database({ legacy: true }), sql = db.sqlite;
@@ -58,10 +59,22 @@ test('migration combines trees without losing people, revisions, comments or sto
     assert.deepEqual(replayed.entities.get(entity.id).data, entity.data);
     assert.equal(replayed.entities.get(entity.id).created_by, entity.created_by);
   }
-  assert.equal((await S.sharedTree(db)).seq, 8);
+  sql.exec(commentSeqMigration);
+  assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 8, comment_seq: 8 });
+});
+
+test('migration 0004 backfills comment_seq independently of tree.seq', async () => {
+  const db = database({ legacy: true }), sql = db.sqlite;
+  await register(db, 'alice');
+  sql.exec(migration);
+  sql.prepare("UPDATE tree SET seq = 10 WHERE id = 'human'").run();
+  sql.prepare("INSERT INTO comment (tree_id, id, seq, target_id, user_id, body, created_at) VALUES ('human', 'c1', 4, NULL, 'alice', 'Hi', 0)").run();
+  sql.prepare("INSERT INTO comment (tree_id, id, seq, target_id, user_id, body, created_at) VALUES ('human', 'c2', 7, NULL, 'alice', 'Hello', 1)").run();
+  sql.exec(commentSeqMigration);
+  assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 10, comment_seq: 7 });
 });
 
 test('migration works on an empty installation', () => {
   const db = database();
-  assert.deepEqual({ ...db.sqlite.prepare('SELECT * FROM tree').get() }, { id: 'human', seq: 0, created_at: 0 });
+  assert.deepEqual({ ...db.sqlite.prepare('SELECT * FROM tree').get() }, { id: 'human', seq: 0, created_at: 0, comment_seq: 0 });
 });

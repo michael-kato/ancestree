@@ -366,6 +366,13 @@ export class ValidationIndex {
   }
 }
 
+function isAttributeOnlyPersonEdit(index, revs) {
+  return revs.length > 0 && revs.every((r) => {
+    const cur = index.entities.get(r.entity_id);
+    return r.kind === 'person' && cur && !cur.deleted && !r.deleted && Boolean(cur.locked) === Boolean(r.data.locked);
+  });
+}
+
 // Singleton Cloudflare Durable Object per tree (`human`) that serializes commits and comment
 // sequence allocations while validating commits against a warm in-memory ValidationIndex.
 export class TreeCoordinator {
@@ -416,16 +423,30 @@ export class TreeCoordinator {
           }
         }
 
+        const attributeOnly = isAttributeOnlyPersonEdit(index, revs);
         let newSeq;
         try {
-          newSeq = await S.writeChangeset(this.env.DB, treeId, index.seq, user.id, message, revs, now);
+          newSeq = await S.writeChangeset(this.env.DB, treeId, index.seq, user.id, message, revs, now, { attributeOnly });
         } catch (err) {
           this.#index = null;
           throw err;
         }
 
         if (newSeq) {
-          index.applyRevs(newSeq, revs);
+          if (newSeq === index.seq + 1) {
+            index.applyRevs(newSeq, revs);
+          } else {
+            try {
+              const missed = await S.changesets(this.env.DB, treeId, index.seq, 500);
+              if (missed.length < 500 && missed.length > 0 && missed[missed.length - 1].seq >= newSeq) {
+                for (const cs of missed) index.applyRevs(cs.seq, cs.ops);
+              } else {
+                this.#index = null;
+              }
+            } catch {
+              this.#index = null;
+            }
+          }
           return {
             changeset: {
               seq: newSeq,
@@ -447,37 +468,19 @@ export class TreeCoordinator {
 
   addComment({ treeId, note }) {
     return this.#serialize(async () => {
-      try {
-        await S.addComment(this.env.DB, treeId, note);
-      } catch (err) {
-        this.#index = null;
-        throw err;
-      }
-      if (this.#index && this.#treeId === treeId) this.#index.seq += 1;
+      await S.addComment(this.env.DB, treeId, note);
     });
   }
 
   editComment({ treeId, id, body, now }) {
     return this.#serialize(async () => {
-      try {
-        await S.editComment(this.env.DB, treeId, id, body, now);
-      } catch (err) {
-        this.#index = null;
-        throw err;
-      }
-      if (this.#index && this.#treeId === treeId) this.#index.seq += 1;
+      await S.editComment(this.env.DB, treeId, id, body, now);
     });
   }
 
   deleteComment({ treeId, id, now }) {
     return this.#serialize(async () => {
-      try {
-        await S.deleteComment(this.env.DB, treeId, id, now);
-      } catch (err) {
-        this.#index = null;
-        throw err;
-      }
-      if (this.#index && this.#treeId === treeId) this.#index.seq += 1;
+      await S.deleteComment(this.env.DB, treeId, id, now);
     });
   }
 

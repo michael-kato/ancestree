@@ -169,16 +169,21 @@ async function log(c) {
 
 async function changes(c) {
   const since = after(c, 'since');
-  if (since >= c.tree.seq) return json({ changesets: [], comments: [], next: since, more: false });
+  const rawCommentSince = c.url.searchParams.get('comment_since');
+  const commentSince = rawCommentSince == null || rawCommentSince === '' ? since : after(c, 'comment_since');
+  const wantChanges = since < c.tree.seq;
+  const wantComments = commentSince < c.tree.comment_seq;
+  if (!wantChanges && !wantComments) {
+    return json({ changesets: [], comments: [], next: since, next_comment: commentSince, more: false });
+  }
   const [sets, notes] = await Promise.all([
-    S.changesets(c.env.DB, c.tree.id, since, PAGE),
-    S.commentsSince(c.env.DB, c.tree.id, since, PAGE),
+    wantChanges ? S.changesets(c.env.DB, c.tree.id, since, PAGE) : [],
+    wantComments ? S.commentsSince(c.env.DB, c.tree.id, commentSince, PAGE) : [],
   ]);
-  // Changesets and comments share seq; a full page caps how far the next poll may skip.
-  const seqs = [since, ...sets.map((s) => s.seq), ...notes.map((n) => n.seq)];
-  const caps = [sets, notes].filter((l) => l.length === PAGE).map((l) => l[l.length - 1].seq);
-  const next = Math.min(Math.max(...seqs), ...caps);
-  return json({ changesets: sets.filter((s) => s.seq <= next), comments: notes.filter((n) => n.seq <= next), next, more: caps.length > 0 });
+  const next = sets.length ? sets[sets.length - 1].seq : since;
+  const nextComment = notes.length ? notes[notes.length - 1].seq : commentSince;
+  const more = sets.length === PAGE || notes.length === PAGE;
+  return json({ changesets: sets, comments: notes, next, next_comment: nextComment, more });
 }
 
 async function listComments(c) {
@@ -288,8 +293,8 @@ const ROUTES = [
   ['GET', '/api/places', places, 'user'],
   ['GET', '/api/tree', getTree, 'public', { tree: 'seq' }],
   ['POST', '/api/tree/changesets', commit, 'user', { tree: 'seq' }],
-  ['GET', '/api/tree/log', log, 'public', { tree: 'id' }],
-  ['GET', '/api/tree/changes', changes, 'public', { tree: 'id' }],
+  ['GET', '/api/tree/log', log, 'public', { tree: 'seq' }],
+  ['GET', '/api/tree/changes', changes, 'public', { tree: 'seq' }],
   ['GET', '/api/tree/comments', listComments, 'public', { tree: 'id' }],
   ['POST', '/api/tree/comments', addComment, 'user', { tree: 'id' }],
   ['PATCH', '/api/tree/comments/:id', editComment, 'user', { tree: 'id', comment: true }],
