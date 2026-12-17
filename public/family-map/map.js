@@ -1,7 +1,11 @@
-import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
+import {select} from 'https://cdn.jsdelivr.net/npm/d3-selection@3.0.1/+esm';
+import {zoom as d3Zoom,zoomIdentity} from 'https://cdn.jsdelivr.net/npm/d3-zoom@3.0.1/+esm';
+import {hierarchy} from 'https://cdn.jsdelivr.net/npm/d3-hierarchy@3.1.3/+esm';
 import {fromRows,relatives,lifespan} from '../tree.js';
 import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';
+import {watchFontLoad} from '../startup.js';
+const d3={select,zoom:d3Zoom,zoomIdentity,hierarchy};
 const snapshot=await fetch('/api/tree').then(response=>{
  if(!response.ok)throw new Error('The tree request failed.');
  return response.json();
@@ -13,7 +17,6 @@ if(!snapshot)throw new Error('The tree request failed.');
 const state=fromRows(snapshot.tree.seq,snapshot.entities),relations=relatives(state);
 const people=[...state.entities.values()].filter(p=>p.kind==='person'&&!p.deleted);
 const el=id=>document.getElementById(id),name=id=>fullName(state.entities.get(id)?.data||{});
-await document.fonts.load('600 15px "Atkinson Hyperlegible Next"').catch(()=>[]);
 const context=document.createElement('canvas').getContext('2d');
 context.font=`600 15px ${getComputedStyle(document.body).fontFamily}`;
 const measure=text=>context.measureText(text).width;
@@ -137,4 +140,8 @@ if(people.length){
  history.replaceState(null,'',settingsUrl());
  addEventListener('popstate',restoreSettings);
  el('share').disabled=false;
+ watchFontLoad(document.fonts,()=>{
+  context.font=`600 15px ${getComputedStyle(document.body).fontFamily}`;
+  draw();
+ });
 }else el('count').textContent='The tree has no people yet.';

@@ -1,8 +1,19 @@
 // Browser app: screens, tree canvas, replay/generations player, side panel, live polling.
-import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
+import { create, select as d3Select } from 'https://cdn.jsdelivr.net/npm/d3-selection@3.0.1/+esm';
+import { zoom, zoomIdentity, zoomTransform } from 'https://cdn.jsdelivr.net/npm/d3-zoom@3.0.1/+esm';
+import { transition } from 'https://cdn.jsdelivr.net/npm/d3-transition@3.0.2/+esm';
+import { easeCubicInOut } from 'https://cdn.jsdelivr.net/npm/d3-ease@3.0.2/+esm';
+import { drag } from 'https://cdn.jsdelivr.net/npm/d3-drag@3.0.1/+esm';
+import { forceSimulation, forceLink, forceManyBody, forceCollide, forceX, forceY } from 'https://cdn.jsdelivr.net/npm/d3-force@3.0.1/+esm';
 import * as T from './tree.js';
 import * as G from './view.js';
 import { familyLayout } from './layout.js';
+import { loadThreadComments, resolveRoute, watchFontLoad } from './startup.js';
+
+const d3 = {
+  create, select: d3Select, zoom, zoomIdentity, zoomTransform, transition, easeCubicInOut, drag,
+  forceSimulation, forceLink, forceManyBody, forceCollide, forceX, forceY,
+};
 
 const PHOTO = 40;
 const PORTS = ['top', 'bottom', 'left', 'right'];
@@ -133,15 +144,15 @@ async function route() {
   stopTree();
   const url = new URL(location.href);
   try {
-    if (url.pathname === '/auth') {
-      await api('/auth/verify', { method: 'POST', body: { token: url.searchParams.get('token') } });
-      history.replaceState(null, '', '/');
+    const next = await resolveRoute({ pathname: url.pathname, searchParams: url.searchParams, api });
+    if (next.screen === 'redirect') {
+      history.replaceState(null, '', next.to);
       return route();
     }
-    me = await api('/me').catch((e) => (e.status === 401 ? null : Promise.reject(e)));
-    if (url.pathname === '/signin' && !me) return loginScreen();
-    if (me && !me.user.name) return nameScreen();
-    return treeScreen();
+    me = next.me;
+    if (next.screen === 'login') return loginScreen();
+    if (next.screen === 'name') return nameScreen();
+    return treeScreen(next.data);
   } catch (e) {
     frontScreen(h('div', { class: 'sheet' }, h('h2', {}, 'That didn’t work'), h('p', {}, e.message), h('a', { href: '/', class: 'btn', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Go to the tree')));
   }
@@ -232,8 +243,8 @@ function stopTree() {
 
 const editor = (person) => T.canEdit(me?.user.id, person);
 
-async function treeScreen() {
-  const [data] = await Promise.all([api('/tree'), document.fonts.load('600 15px "Atkinson Hyperlegible Next"').catch(() => [])]);
+async function treeScreen(data) {
+  data ||= await api('/tree');
   const state = T.fromRows(data.tree.seq, data.entities), selected = G.defaultFocus(state);
   V = {
     tree: data.tree,
@@ -241,12 +252,19 @@ async function treeScreen() {
     replayer: null, logLoading: null,
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null,
-    comments: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
+    comments: new Map(), commentsLoading: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
     counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(),
   };
+  const cur = V;
+  loadComments(selected);
   buildWorkspace();
   draw({ fit: true });
   renderPanel();
+  watchFontLoad(document.fonts, () => {
+    if (cur !== V) return;
+    V.layoutCache = null;
+    draw({ duration: 0 });
+  });
   V.pollTimer = setInterval(() => document.visibilityState === 'visible' && poll(), POLL_MS);
 }
 
@@ -900,16 +918,25 @@ function chatView() {
   ];
 }
 
+function loadComments(targetId) {
+  const cur = V;
+  return loadThreadComments({
+    comments: cur.comments,
+    pending: cur.commentsLoading,
+    targetId,
+    api,
+    onLoaded: (key) => { if (cur === V && cur.el && threadKey() === key && !cur.form) renderPanel(); },
+    onError: (e) => { if (cur === V) toast(e.message, 'error'); },
+  });
+}
+
 function threadSection(targetId, title, placeholder) {
   const key = targetId || '';
   const box = h('section', { class: 'section' }, h('h3', {}, title));
   const list = V.comments.get(key);
   if (!list) {
     box.append(h('p', { class: 'hint' }, 'Loading comments…'));
-    api(`/tree/comments${targetId ? `?target=${targetId}` : ''}`).then(({ comments }) => {
-      V.comments.set(key, comments);
-      if (threadKey() === key) renderPanel();
-    }, (e) => toast(e.message, 'error'));
+    loadComments(targetId);
     return box;
   }
   const live = list.filter((n) => !n.deleted_at);
