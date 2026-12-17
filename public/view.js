@@ -41,6 +41,11 @@ export function wrapText(text, width, measure) {
   return lines;
 }
 
+export function personAriaLabel({ name, years, locked = false, distanceLabel = '', commentCount = 0 } = {}) {
+  const comments = commentCount > 0 ? `${commentCount} ${commentCount === 1 ? 'comment' : 'comments'}` : '';
+  return [name || 'Unknown', years, locked ? 'Locked' : '', distanceLabel, comments].filter(Boolean).join(', ');
+}
+
 export function cardLayout(name, subtitle, photo, measure) {
   const textWidth = 144;
   const nameLines = wrapText(name, textWidth, measure);
