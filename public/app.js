@@ -154,7 +154,7 @@ async function route() {
 // ---------- front screens ----------
 
 function frontScreen(...content) {
-  root.replaceChildren(h('div', { class: 'front ground' }, h('div', { class: 'front-inner' },
+  root.replaceChildren(h('main', { id: 'main-content', tabindex: '-1', class: 'front ground' }, h('div', { class: 'front-inner' },
     h('div', {}, h('h1', { class: 'wordmark' }, 'Ancestree'), h('p', { class: 'wordmark-sub' }, 'One human tree. Free to view. Open to registered contributors.')),
     ...content)));
 }
@@ -331,7 +331,7 @@ function buildWorkspace() {
     V.el.zoomLevel,
     h('button', { type: 'button', 'aria-label': 'Zoom in', onclick: () => zoomBy(1 / 0.6) }, '+'),
     h('button', { type: 'button', onclick: () => fitView(V.layout, 250) }, 'Fit tree'));
-  V.el.stage = h('main', { class: 'stage ground' }, V.el.svg.node(), V.el.empty, V.el.player, zoomControls);
+  V.el.stage = h('main', { id: 'main-content', tabindex: '-1', class: 'stage ground' }, h('h1', { class: 'sr-only' }, 'Ancestree'), V.el.svg.node(), V.el.empty, V.el.player, zoomControls);
   const tabOrder = ['person', 'chat', 'history'];
   const tabBtn = (key, label) => h('button', {
     type: 'button',
@@ -377,17 +377,22 @@ function buildWorkspace() {
     V.el.threadSection,
     V.el.personFooter,
     V.el.historyPanel);
-  root.replaceChildren(h('div', { class: 'app' },
-    h('header', { class: 'bar' },
-      h('a', { class: 'home', href: '/', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Ancestree'),
-      h('span', { class: 'spacer' }),
-      h('a', { class: 'btn quiet small', href: '/family-map/' }, 'Family map'),
-      V.el.find, V.el.overview, V.el.modes, V.el.sound,
-      editor() && h('button', { class: 'btn quiet small', onclick: () => { V.selected = null; openForm({ type: 'add', relation: 'first' }); } }, 'Add person'),
-      me ? h('button', { class: 'btn quiet small', onclick: signOut }, 'Sign out')
-        : h('a', { class: 'btn quiet small', href: '/signin', onclick: (ev) => { ev.preventDefault(); go('/signin'); } }, 'Sign in to edit')),
-    V.el.stage,
-    h('aside', { class: 'panel', 'aria-label': 'Details' }, V.el.tabs, V.el.body)));
+  root.replaceChildren(
+    h('a', {
+      class: 'skip-link', href: '#main-content',
+      onclick: (ev) => { ev.preventDefault(); V.el.stage.focus(); },
+    }, 'Skip to main content'),
+    h('div', { class: 'app' },
+      h('header', { class: 'bar' },
+        h('a', { class: 'home', href: '/', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Ancestree'),
+        h('span', { class: 'spacer' }),
+        h('a', { class: 'btn quiet small', href: '/family-map/' }, 'Family map'),
+        V.el.find, V.el.overview, V.el.modes, V.el.sound,
+        editor() && h('button', { class: 'btn quiet small', onclick: () => { V.selected = null; openForm({ type: 'add', relation: 'first' }); } }, 'Add person'),
+        me ? h('button', { class: 'btn quiet small', onclick: signOut }, 'Sign out')
+          : h('a', { class: 'btn quiet small', href: '/signin', onclick: (ev) => { ev.preventDefault(); go('/signin'); } }, 'Sign in to edit')),
+      V.el.stage,
+      h('aside', { class: 'panel', 'aria-label': 'Details' }, V.el.tabs, V.el.body)));
 }
 
 // ---------- canvas ----------
@@ -1052,7 +1057,7 @@ function renderPanel() {
     V.el.historyPanel.hidden = true;
     V.el.chatIntro.hidden = false;
     V.el.threadSection.hidden = false;
-    renderThread(null, 'Chat', 'Write a public message');
+    renderThread(null, 'Chat', 'Write a public message', 'h2');
     return;
   }
 
@@ -1115,9 +1120,9 @@ function renderThreadForCurrentTab() {
   if (V.form) return;
   if (V.tab === 'person') {
     const p = V.state.entities.get(V.selected);
-    if (T.isLive(p)) renderThread(p.id, `Comments about ${T.displayName(p.data) || 'this person'}`, 'Share a memory or ask a question');
+    if (T.isLive(p)) renderThread(p.id, `Comments about ${T.displayName(p.data) || 'this person'}`, 'Share a memory or ask a question', 'h3');
   } else if (V.tab === 'chat') {
-    renderThread(null, 'Chat', 'Write a public message');
+    renderThread(null, 'Chat', 'Write a public message', 'h2');
   }
 }
 
@@ -1133,9 +1138,15 @@ function loadComments(targetId) {
   });
 }
 
-function renderThread(targetId, title, placeholder) {
+function renderThread(targetId, title, placeholder, heading = 'h3') {
   const key = targetId || '';
-  V.el.threadHeading.textContent = title;
+  if (V.el.threadHeading.tagName.toLowerCase() !== heading) {
+    const nextHeading = h(heading, {}, title);
+    V.el.threadHeading.replaceWith(nextHeading);
+    V.el.threadHeading = nextHeading;
+  } else {
+    V.el.threadHeading.textContent = title;
+  }
   const list = V.comments.get(key);
   if (!list) {
     V.renderedThreadListKey = null;
@@ -1308,13 +1319,13 @@ async function deleteNote(n) {
 
 function renderHistory() {
   if (!V.replayer) {
-    fill(V.el.historyPanel, h('p', { class: 'hint' }, 'Loading history…'));
+    fill(V.el.historyPanel, h('section', { class: 'section' }, h('h2', {}, 'History'), h('p', { class: 'hint' }, 'Loading history…')));
     loadLog().then(() => V?.tab === 'history' && !V.form && renderHistory(), (e) => toast(e.message, 'error'));
     return;
   }
   const log = V.replayer.log;
   if (!log.length) {
-    fill(V.el.historyPanel, h('p', { class: 'hint' }, 'No edits yet. Every change anyone makes shows up here.'));
+    fill(V.el.historyPanel, h('section', { class: 'section' }, h('h2', {}, 'History'), h('p', { class: 'hint' }, 'No edits yet. Every change anyone makes shows up here.')));
     return;
   }
   const items = [];
@@ -1327,7 +1338,7 @@ function renderHistory() {
         h('button', { class: 'link', onclick: async () => { await setMode('replay'); seek(i, 300); } }, 'Show in Edits'),
         editor() && h('button', { class: 'link', onclick: () => undo(i) }, 'Undo'))));
   }
-  fill(V.el.historyPanel, h('p', { class: 'hint' }, `${log.length} edits. Undo adds a new edit, so nothing is ever lost.`), h('ul', { class: 'history' }, items));
+  fill(V.el.historyPanel, h('section', { class: 'section' }, h('h2', {}, 'History'), h('p', { class: 'hint' }, `${log.length} edits. Undo adds a new edit, so nothing is ever lost.`), h('ul', { class: 'history' }, items)));
 }
 
 async function undo(step) {
