@@ -4,6 +4,7 @@ import * as T from './tree.js';
 import * as G from './view.js';
 import { familyLayout, layoutKey } from './layout.js';
 import { TABLIST_LABEL, TABPANEL_ID, renderTablist } from './tabs.js';
+import { createEdgeRouter } from './edge-router.js';
 
 const PHOTO = 40;
 const PORTS = ['top', 'bottom', 'left', 'right'];
@@ -229,8 +230,11 @@ function stopTree() {
   quick = null;
   clearInterval(V.pollTimer);
   V.playing = false;
+  V.edgeRouter?.dispose();
   V = null;
 }
+
+addEventListener('pagehide', () => V?.edgeRouter?.dispose());
 
 const editor = (person) => T.canEdit(me?.user.id, person);
 
@@ -244,6 +248,7 @@ async function treeScreen() {
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null,
     comments: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
+    edgeRouter: createEdgeRouter(),
     counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(),
   };
   buildWorkspace();
@@ -386,21 +391,7 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
   V.pos = pos;
   fill(V.el.find, h('option', { value: '' }, 'Find a person…'), g.people.map((p) => h('option', { value: p.id }, fullName(p.data) || 'Unknown')));
   const t = d3.transition().duration(reduceMotion ? 0 : duration).ease(d3.easeCubicInOut);
-  const edgeData = G.connectionPaths(state, g, pos);
-  const connections = V.el.edges.selectAll('g.connection').data(edgeData, (d) => d.id).join(
-    (enter) => {
-      const group = enter.append('g').attr('class', 'connection').attr('opacity', 0);
-      group.append('path').attr('class', 'edge-gap').attr('d', (d) => d.d);
-      group.append('path').attr('class', 'edge').attr('d', (d) => d.d);
-      return group.call((s) => s.transition(t).attr('opacity', 1));
-    },
-    (update) => update.classed('exiting', false).call((s) => {
-      s.transition(t).attr('opacity', 1);
-      s.selectAll('path').transition(t).attr('d', (d) => d.d);
-    }),
-    (exit) => exit.classed('exiting', true).call((s) => s.transition(t).style('opacity', 0).remove()),
-  );
-  connections.select('.edge').attr('marker-end', (d) => d.child ? 'url(#child-arrow)' : null).classed('chosen', (d) => !!d.chosen).classed('mixed', (d) => !!d.mixed);
+  const edgePromise = V.edgeRouter.route(token, state, g, pos);
 
   const at = (d) => `translate(${pos.get(d.id).x},${pos.get(d.id).y})`;
   V.el.people.selectAll('g.person').data(g.people, (d) => d.id).join(
@@ -459,6 +450,25 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
   renderEmpty(g.people.length);
   if (fit || !V.fitted) { fitView(layout, duration, visible); V.fitted = true; }
   V.pos = pos;
+
+  const edgeData = await edgePromise;
+  if (!V || token !== V.drawToken || !edgeData) return;
+  const edgeT = d3.transition().duration(reduceMotion ? 0 : duration).ease(d3.easeCubicInOut);
+  const connections = V.el.edges.selectAll('g.connection').data(edgeData, (d) => d.id).join(
+    (enter) => {
+      const group = enter.append('g').attr('class', 'connection').attr('opacity', 0);
+      group.append('path').attr('class', 'edge-gap').attr('d', (d) => d.d);
+      group.append('path').attr('class', 'edge').attr('d', (d) => d.d);
+      return group.call((s) => s.transition(edgeT).attr('opacity', 1));
+    },
+    (update) => update.classed('exiting', false).call((s) => {
+      s.transition(edgeT).attr('opacity', 1);
+      s.selectAll('path').transition(edgeT).attr('d', (d) => d.d);
+    }),
+    (exit) => exit.classed('exiting', true).call((s) => s.transition(edgeT).style('opacity', 0).remove()),
+  );
+  connections.select('.edge').attr('marker-end', (d) => d.child ? 'url(#child-arrow)' : null).classed('chosen', (d) => !!d.chosen).classed('mixed', (d) => !!d.mixed);
+  colorEdges(state, visible);
 }
 
 function setBadge(g, d) {
@@ -599,12 +609,28 @@ function select(id) {
   renderPanel();
 }
 
-function colorPeople(state, visible) {
+function relationContext(state, visible) {
   const focus = T.isLive(state.entities.get(V.selected)) && (!visible || visible.has(V.selected)) ? V.selected : null;
   const distances = T.relationshipDistances(state, focus);
   const siblings = G.siblingHighlights(state, focus);
   const colors = V.colorState?.pos === V.pos ? V.colorState.colors : new Map([...V.pos].filter(([, p]) => p.width).map(([id, p]) => [id, G.fieldColor(p.x + p.width / 2, p.y + p.height / 2)]));
   V.colorState = { pos: V.pos, colors };
+  return { focus, distances, siblings, colors };
+}
+
+function colorEdges(state, visible, ctx = relationContext(state, visible)) {
+  const { focus, distances, siblings, colors } = ctx;
+  const highlighted = (d) => d.people.includes(focus) || d.refs.some((id) => siblings.edges.has(id));
+  const connections = V.el.edges.selectAll('.connection:not(.exiting)').classed('highlighted', highlighted);
+  connections.select('.edge').classed('highlighted', highlighted)
+    .style('filter', (d) => highlighted(d) ? 'none' : G.distanceFilter(Math.max(distances.get(d.a) ?? Infinity, distances.get(d.b) ?? Infinity), Boolean(focus)))
+    .style('--edge-color', (d) => G.colorCss([0, 1, 2].map((axis) => ((colors.get(d.a) || [0.8, 0, 0])[axis] + (colors.get(d.b) || [0.8, 0, 0])[axis]) / 2)));
+  connections.filter(highlighted).raise();
+}
+
+function colorPeople(state, visible) {
+  const ctx = relationContext(state, visible);
+  const { focus, distances, siblings, colors } = ctx;
   const filter = (id) => G.distanceFilter(distances.get(id), Boolean(focus));
   const from = nameOf(state.entities.get(focus));
   V.el.people.selectAll('g.person:not(.exiting)').each(function (d) {
@@ -618,12 +644,7 @@ function colorPeople(state, visible) {
     g.attr('aria-label', `${fullName(d.data) || 'Unknown'}. ${label}.${d.data.locked ? ' Locked.' : ''}`);
     g.select('title').text(`${fullName(d.data) || 'Unknown'}: ${label}${d.data.locked ? '. Locked' : ''}`);
   });
-  const highlighted = (d) => d.people.includes(focus) || d.refs.some((id) => siblings.edges.has(id));
-  const connections = V.el.edges.selectAll('.connection:not(.exiting)').classed('highlighted', highlighted);
-  connections.select('.edge').classed('highlighted', highlighted)
-    .style('filter', (d) => highlighted(d) ? 'none' : G.distanceFilter(Math.max(distances.get(d.a) ?? Infinity, distances.get(d.b) ?? Infinity), Boolean(focus)))
-    .style('--edge-color', (d) => G.colorCss([0, 1, 2].map((axis) => ((colors.get(d.a) || [0.8, 0, 0])[axis] + (colors.get(d.b) || [0.8, 0, 0])[axis]) / 2)));
-  connections.filter(highlighted).raise();
+  colorEdges(state, visible, ctx);
   V.el.overview.disabled = !focus;
 }
 
