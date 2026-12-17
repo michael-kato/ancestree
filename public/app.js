@@ -3,6 +3,7 @@ import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
 import * as T from './tree.js';
 import * as G from './view.js';
 import { familyLayout } from './layout.js';
+import { PAN_DIRECTIONS, panViewport, bindCanvasKeyboard, chevronIcon } from './viewport.js';
 
 const PHOTO = 40;
 const PORTS = ['top', 'bottom', 'left', 'right'];
@@ -240,7 +241,7 @@ async function treeScreen() {
     state, cursor: data.tree.seq,
     replayer: null, logLoading: null,
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
-    selected, tab: selected ? 'person' : 'chat', form: null,
+    selected, tab: selected ? 'person' : 'chat', form: null, connect: null,
     comments: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
     counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(),
   };
@@ -255,7 +256,7 @@ function buildWorkspace() {
   V.el = {};
   V.el.modes = h('div', { class: 'modes', role: 'group', 'aria-label': 'View' },
     modeBtn('live', 'Tree'), modeBtn('replay', 'Edits'), modeBtn('generations', 'Timelapse'));
-  V.el.svg = d3.create('svg').attr('aria-label', 'Shared human tree');
+  V.el.svg = d3.create('svg').attr('aria-label', 'Shared human tree').attr('tabindex', 0);
   V.el.svg.append('defs').html('<clipPath id="avatar" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath><marker id="child-arrow" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0L9,5L0,10Z" fill="context-stroke"/></marker>');
   V.el.view = V.el.svg.append('g');
   V.el.edges = V.el.view.append('g');
@@ -277,12 +278,24 @@ function buildWorkspace() {
     if (V.sound) enableAudio();
   } }, 'Sound on');
   V.el.zoomLevel = h('output', { 'aria-label': 'Zoom level' }, '100%');
-  const zoomBy = (factor) => V.el.svg.transition().duration(reduceMotion ? 0 : 180).call(V.zoom.scaleBy, factor);
-  const zoomControls = h('div', { class: 'zoom-controls', role: 'group', 'aria-label': 'Tree zoom' },
+  const zoomBy = (factor) => (reduceMotion ? V.el.svg.call(V.zoom.scaleBy, factor) : V.el.svg.transition().duration(180).call(V.zoom.scaleBy, factor));
+  const panBy = (dir) => panViewport(V.el.svg, V.zoom, dir, { reducedMotion: reduceMotion });
+  bindCanvasKeyboard(V.el.svg.node(), {
+    onPan: panBy,
+    onZoomIn: () => zoomBy(1 / 0.6),
+    onZoomOut: () => zoomBy(0.6),
+    onFit: () => fitView(V.layout, 250),
+  });
+  const panGroup = h('div', { class: 'pan-group', role: 'group', 'aria-label': 'Pan canvas' },
+    PAN_DIRECTIONS.map(({ dir, label, path }) =>
+      h('button', { type: 'button', 'aria-label': label, title: label, onclick: () => panBy(dir) }, chevronIcon(path))));
+  const zoomControls = h('div', { class: 'zoom-controls', role: 'group', 'aria-label': 'Tree zoom and pan' },
     h('button', { type: 'button', 'aria-label': 'Zoom out', onclick: () => zoomBy(0.6) }, '−'),
     V.el.zoomLevel,
     h('button', { type: 'button', 'aria-label': 'Zoom in', onclick: () => zoomBy(1 / 0.6) }, '+'),
-    h('button', { type: 'button', onclick: () => fitView(V.layout, 250) }, 'Fit tree'));
+    h('button', { type: 'button', onclick: () => fitView(V.layout, 250) }, 'Fit tree'),
+    h('span', { class: 'viewport-divider', 'aria-hidden': 'true' }),
+    panGroup);
   V.el.stage = h('main', { class: 'stage ground' }, V.el.svg.node(), V.el.empty, V.el.player, zoomControls);
   V.el.tabs = h('nav', { class: 'tabs', role: 'tablist' });
   V.el.body = h('div', { class: 'panel-body' });
@@ -516,8 +529,12 @@ const RELATION_WORD = { parent: 'a parent', child: 'a child', partner: 'a partne
 async function linkPeople(from, dir, to) {
   const a = nameOf(V.state.entities.get(from)), b = nameOf(V.state.entities.get(to));
   let ops;
-  try { ops = T.relateOps(V.state, from, dir, to, () => crypto.randomUUID()); } catch (e) { return toast(e.message, 'error'); }
-  if (await commit(`Linked ${b} as ${RELATION_WORD[dir]} of ${a}`, ops)) toast(`${b} is now ${RELATION_WORD[dir]} of ${a}`);
+  try { ops = T.relateOps(V.state, from, dir, to, () => crypto.randomUUID()); } catch (e) { toast(e.message, 'error'); return false; }
+  if (await commit(`Linked ${b} as ${RELATION_WORD[dir]} of ${a}`, ops)) {
+    toast(`${b} is now ${RELATION_WORD[dir]} of ${a}`);
+    return true;
+  }
+  return false;
 }
 
 let quick = null; // the open quick-add card: { el, line }
@@ -566,7 +583,9 @@ function fitView(layout, duration) {
   const { width, height } = V.el.svg.node().getBoundingClientRect();
   const playerSpace = V.mode === 'live' ? 0 : 150;
   const { x, y, k } = G.fitTransform(layout, width, height - playerSpace);
-  V.el.svg.transition().duration(reduceMotion ? 0 : duration).call(V.zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
+  const tr = d3.zoomIdentity.translate(x, y).scale(k);
+  if (reduceMotion || !duration) V.el.svg.call(V.zoom.transform, tr);
+  else V.el.svg.transition().duration(duration).call(V.zoom.transform, tr);
 }
 
 function renderEmpty(count) {
@@ -583,6 +602,7 @@ function renderEmpty(count) {
 function select(id) {
   V.selected = id;
   V.form = null;
+  V.connect = null;
   V.tab = id ? 'person' : 'chat';
   V.el.people.selectAll('g.person').classed('selected', (d) => d.id === id);
   const shown = shownState();
@@ -645,6 +665,7 @@ async function setMode(mode) {
   closeQuickAdd();
   V.playing = false;
   V.mode = mode;
+  V.connect = null;
   V.lastGenerationYear = null;
   V.el.modes.querySelectorAll('button').forEach((b, i) => b.setAttribute('aria-pressed', String(['live', 'replay', 'generations'][i] === mode)));
   if (mode === 'replay') {
@@ -658,6 +679,7 @@ async function setMode(mode) {
     V.year = V.yearRange ? V.yearRange[1] : null;
   }
   renderPlayer();
+  if (V.tab === 'person') renderPanel();
   draw({ fit: true });
 }
 
@@ -824,8 +846,8 @@ function ingest(changesets, notes) {
     }
     if (V.mode === 'live') draw({ highlight: lit });
     if (V.mode === 'replay') { V.el.range.max = V.replayer.length; renderCaption(); }
-    if (V.selected && !T.isLive(V.state.entities.get(V.selected))) { V.selected = null; V.tab = 'chat'; }
-    if (!V.form) renderPanel();
+    if (V.selected && !T.isLive(V.state.entities.get(V.selected))) { V.selected = null; V.connect = null; V.tab = 'chat'; }
+    if (!V.form && !V.connect) renderPanel();
   }
   for (const n of notes) {
     countNote(n);
@@ -834,7 +856,7 @@ function ingest(changesets, notes) {
     if (!list) continue;
     const i = list.findIndex((x) => x.id === n.id);
     if (i >= 0) list[i] = n; else list.push(n);
-    if (threadKey() === key && !V.form) renderPanel();
+    if (threadKey() === key && !V.form && !V.connect) renderPanel();
   }
 }
 
@@ -850,10 +872,12 @@ function renderPanel() {
   V.el.tabs.replaceChildren(...tabs.map(([key, label]) => h('button', {
     // The first-person form belongs to no tab.
     role: 'tab', 'aria-selected': String(V.tab === key && V.form?.relation !== 'first'),
-    onclick: () => { V.tab = key; V.form = null; renderPanel(); },
+    onclick: () => { V.tab = key; V.form = null; V.connect = null; renderPanel(); },
   }, clip(label, 18))));
+  const keepConnectFocus = document.activeElement?.classList?.contains('connect-toggle');
   const body = V.form ? formView() : { person: personView, chat: chatView, history: historyView }[V.tab]();
   fill(V.el.body, body);
+  if (keepConnectFocus) V.el.body.querySelector('.connect-toggle')?.focus();
 }
 
 function personView() {
@@ -868,18 +892,100 @@ function personView() {
     ...(children.get(p.id) || []).map((r) => kinRow(r, r.type === 'birth' ? 'child' : `${r.type} child`)),
   ];
   const fact = (label, date, place) => (date || place) && h('p', {}, `${label} ${[formatDate(date), place && `in ${place}`].filter(Boolean).join(' ')}`);
+  const canConnect = editor(p) && V.mode === 'live';
+  const focusConnectToggle = () => V.el.body.querySelector('.connect-toggle')?.focus();
+  const toggleConnect = () => {
+    if (V.connect) {
+      V.connect = null;
+      renderPanel();
+      focusConnectToggle();
+    } else {
+      V.connect = { dir: 'parent', target: '' };
+      renderPanel();
+      queueMicrotask(() => V.el.body.querySelector('#connect-relationship')?.focus());
+    }
+  };
+  let connectCard = false;
+  if (canConnect && V.connect) {
+    const candidates = [...V.state.entities.values()]
+      .filter((other) => T.isLive(other) && other.kind === 'person' && other.id !== p.id && editor(other))
+      .sort((a, b) => (fullName(a.data) || 'Unknown').localeCompare(fullName(b.data) || 'Unknown'));
+    if (candidates.length && !candidates.some((c) => c.id === V.connect.target)) {
+      V.connect.target = candidates[0].id;
+    } else if (!candidates.length) {
+      V.connect.target = '';
+    }
+    const relSelect = h('select', {
+      id: 'connect-relationship', name: 'dir',
+      onchange: (ev) => { if (V.connect) V.connect.dir = ev.target.value; },
+    },
+      [['parent', 'Parent'], ['partner', 'Partner'], ['child', 'Child']].map(([v, label]) =>
+        h('option', { value: v, selected: V.connect.dir === v }, label)));
+    const personSelect = h('select', {
+      id: 'connect-person', name: 'target', disabled: !candidates.length,
+      onchange: (ev) => { if (V.connect) V.connect.target = ev.target.value; },
+    },
+      candidates.length
+        ? candidates.map((other) => h('option', { value: other.id, selected: V.connect.target === other.id }, fullName(other.data) || 'Unknown'))
+        : h('option', { value: '' }, 'No editable people available'));
+    const submitBtn = h('button', { type: 'submit', class: 'btn connect-submit', disabled: !candidates.length }, 'Link person');
+    connectCard = h('form', {
+      id: 'connect-existing-form', class: 'connect-card',
+      onkeydown: (ev) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          V.connect = null;
+          renderPanel();
+          focusConnectToggle();
+        }
+      },
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        const dir = relSelect.value, target = personSelect.value;
+        if (!target) { personSelect.focus(); return; }
+        submitBtn.disabled = true;
+        const ok = await linkPeople(p.id, dir, target);
+        if (ok) {
+          V.connect = null;
+          renderPanel();
+          focusConnectToggle();
+        } else {
+          submitBtn.disabled = !candidates.length;
+        }
+      },
+    },
+      h('h3', { class: 'connect-title' }, 'Connect existing person'),
+      h('div', { class: 'grid2' },
+        h('label', { class: 'field', for: 'connect-relationship' }, 'Relationship', relSelect),
+        h('label', { class: 'field', for: 'connect-person' }, 'Person', personSelect)),
+      !candidates.length && h('p', { class: 'hint' }, 'No other unlocked or editable people are available to connect.'),
+      h('div', { class: 'row' },
+        submitBtn,
+        h('button', {
+          type: 'button', class: 'btn quiet',
+          onclick: () => { V.connect = null; renderPanel(); focusConnectToggle(); },
+        }, 'Cancel')));
+  }
   return [
     h('div', { class: 'person-head' },
       d.photo && h('img', { class: 'portrait', src: `/api/tree/media/${d.photo}`, alt: `Photo of ${nameOf(p)}` }),
       h('h2', {}, fullName(d) || 'Unknown'),
       h('div', { class: 'facts' }, fact('Born', d.birth, d.birth_place), fact('Died', d.death)),
       d.notes && h('p', { class: 'notes' }, d.notes)),
-    editor(p) && V.mode === 'live' && h('div', { class: 'actions' },
-      h('button', { class: 'btn small', onclick: () => openForm({ type: 'edit' }) }, 'Edit details'),
-      h('button', { class: 'btn quiet small', onclick: () => openForm({ type: 'add', relation: 'parent' }) }, 'Add parent'),
-      h('button', { class: 'btn quiet small', onclick: () => openForm({ type: 'add', relation: 'partner' }) }, 'Add partner'),
-      h('button', { class: 'btn quiet small', onclick: () => openForm({ type: 'add', relation: 'child' }) }, 'Add child')),
-    editor(p) && h('p', { class: 'hint' }, 'Tip: drag from the dots on a card to add relatives. Drop on another card to link two people.'),
+    canConnect && h('div', { class: 'actions' },
+      h('button', { type: 'button', class: 'btn small', onclick: () => openForm({ type: 'edit' }) }, 'Edit details'),
+      h('button', { type: 'button', class: 'btn quiet small', onclick: () => openForm({ type: 'add', relation: 'parent' }) }, 'Add parent'),
+      h('button', { type: 'button', class: 'btn quiet small', onclick: () => openForm({ type: 'add', relation: 'partner' }) }, 'Add partner'),
+      h('button', { type: 'button', class: 'btn quiet small', onclick: () => openForm({ type: 'add', relation: 'child' }) }, 'Add child'),
+      h('button', {
+        type: 'button',
+        class: `btn quiet connect-toggle${V.connect ? ' active' : ''}`,
+        'aria-expanded': String(Boolean(V.connect)),
+        'aria-controls': 'connect-existing-form',
+        onclick: toggleConnect,
+      }, 'Connect existing person')),
+    connectCard,
+    editor(p) && h('p', { class: 'hint' }, 'Tip: use Connect existing person above, or drag from a card’s dots onto another card to link two people.'),
     h('p', { class: 'hint' }, d.locked ? 'Locked. Only the node creator can edit this person and their relationships.' : 'Open to edits by any registered user.'),
     me?.user.id === p.created_by && V.mode === 'live' && h('button', { class: 'btn quiet small', onclick: () => toggleLock(p) }, d.locked ? 'Unlock node' : 'Lock node'),
     kin.length > 0 && h('section', { class: 'section' }, h('h3', {}, 'Family'), h('ul', { class: 'kin' }, kin)),
@@ -1020,6 +1126,7 @@ async function undo(step) {
 
 function openForm(form) {
   V.form = form;
+  V.connect = null;
   if (form.relation === 'first') V.tab = 'chat';
   renderPanel();
 }

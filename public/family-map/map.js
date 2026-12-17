@@ -2,6 +2,7 @@ import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
 import {fromRows,relatives,lifespan} from '../tree.js';
 import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';
+import {panViewport,bindCanvasKeyboard,prefersReducedMotion} from '../viewport.js';
 const snapshot=await fetch('/api/tree').then(response=>{
  if(!response.ok)throw new Error('The tree request failed.');
  return response.json();
@@ -130,7 +131,11 @@ el('share').onclick=async()=>{
   el('share-status').textContent='Copy the link from the address bar.';
  }
 };
-el('fit').onclick=fit;el('out').onclick=()=>svg.call(zoom.scaleBy,0.7);el('in').onclick=()=>svg.call(zoom.scaleBy,1/0.7);
+const zoomBy=factor=>prefersReducedMotion()?svg.call(zoom.scaleBy,factor):svg.transition().duration(180).call(zoom.scaleBy,factor);
+const panBy=dir=>panViewport(svg,zoom,dir,{getScale:()=>transform.k});
+el('fit').onclick=fit;el('out').onclick=()=>zoomBy(0.7);el('in').onclick=()=>zoomBy(1/0.7);
+for(const dir of ['up','down','left','right'])el(`pan-${dir}`).onclick=()=>panBy(dir);
+bindCanvasKeyboard(svg.node(),{onPan:panBy,onZoomIn:()=>zoomBy(1/0.7),onZoomOut:()=>zoomBy(0.7),onFit:fit});
 let initial=true;new ResizeObserver(()=>{if(chart&&!initial)fit();initial=false;}).observe(document.querySelector('.chart'));
 if(people.length){
  restoreSettings();
