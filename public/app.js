@@ -5,6 +5,7 @@ import * as G from './view.js';
 import { familyLayout, layoutKey } from './layout.js';
 import { TABLIST_LABEL, TABPANEL_ID, renderTablist } from './tabs.js';
 import { createEdgeRouter } from './edge-router.js';
+import { loadThreadComments, resolveRoute, watchFontLoad } from './startup.js';
 
 const PHOTO = 40;
 const PORTS = ['top', 'bottom', 'left', 'right'];
@@ -135,16 +136,16 @@ async function route() {
   stopTree();
   const url = new URL(location.href);
   try {
-    if (url.pathname === '/auth') {
-      const token = new URLSearchParams(url.hash.slice(1)).get('token') || url.searchParams.get('token') || '';
-      history.replaceState(null, '', '/');
-      await api('/auth/verify', { method: 'POST', body: { token } });
+    if (url.pathname === '/auth') history.replaceState(null, '', '/');
+    const next = await resolveRoute({ pathname: url.pathname, searchParams: url.searchParams, hash: url.hash, api });
+    if (next.screen === 'redirect') {
+      history.replaceState(null, '', next.to);
       return route();
     }
-    me = await api('/me').catch((e) => (e.status === 401 ? null : Promise.reject(e)));
-    if (url.pathname === '/signin' && !me) return loginScreen();
-    if (me && !me.user.name) return nameScreen();
-    return treeScreen();
+    me = next.me;
+    if (next.screen === 'login') return loginScreen();
+    if (next.screen === 'name') return nameScreen();
+    return treeScreen(next.data);
   } catch (e) {
     frontScreen(h('div', { class: 'sheet' }, h('h2', {}, 'That didn’t work'), h('p', {}, e.message), h('a', { href: '/', class: 'btn', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Go to the tree')));
   }
@@ -238,8 +239,8 @@ addEventListener('pagehide', () => V?.edgeRouter?.dispose());
 
 const editor = (person) => T.canEdit(me?.user.id, person);
 
-async function treeScreen() {
-  const [data] = await Promise.all([api('/tree'), document.fonts.load('600 15px "Atkinson Hyperlegible Next"').catch(() => [])]);
+async function treeScreen(data) {
+  data ||= await api('/tree');
   const state = T.fromRows(data.tree.seq, data.entities), selected = G.defaultFocus(state);
   V = {
     tree: data.tree,
@@ -247,13 +248,20 @@ async function treeScreen() {
     replayer: null, logLoading: null,
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null,
-    comments: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
+    comments: new Map(), commentsLoading: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
     edgeRouter: createEdgeRouter(),
     counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(),
   };
+  const cur = V;
+  loadComments(selected);
   buildWorkspace();
   draw({ fit: true });
   renderPanel();
+  watchFontLoad(document.fonts, () => {
+    if (cur !== V) return;
+    V.layoutCache = null;
+    draw({ duration: 0 });
+  });
   V.pollTimer = setInterval(() => document.visibilityState === 'visible' && poll(), POLL_MS);
 }
 
@@ -945,16 +953,25 @@ function chatView() {
   ];
 }
 
+function loadComments(targetId) {
+  const cur = V;
+  return loadThreadComments({
+    comments: cur.comments,
+    pending: cur.commentsLoading,
+    targetId,
+    api,
+    onLoaded: (key) => { if (cur === V && cur.el && threadKey() === key && !cur.form) renderPanel(); },
+    onError: (e) => { if (cur === V) toast(e.message, 'error'); },
+  });
+}
+
 function threadSection(targetId, title, placeholder) {
   const key = targetId || '';
   const box = h('section', { class: 'section' }, h('h3', {}, title));
   const list = V.comments.get(key);
   if (!list) {
     box.append(h('p', { class: 'hint' }, 'Loading comments…'));
-    api(`/tree/comments${targetId ? `?target=${targetId}` : ''}`).then(({ comments }) => {
-      V.comments.set(key, comments);
-      if (threadKey() === key) renderPanel();
-    }, (e) => toast(e.message, 'error'));
+    loadComments(targetId);
     return box;
   }
   const live = list.filter((n) => !n.deleted_at);

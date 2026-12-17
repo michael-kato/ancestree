@@ -3,6 +3,7 @@ import {fromRows,relatives,lifespan} from '../tree.js';
 import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';
 import {describeRecord as formatRecord,bindEdgeAccessibility,renderConnectionPanel,renderRelativesList} from './records.js';
+import {watchFontLoad} from '../startup.js';
 const snapshot=await fetch('/api/tree?view=map').then(response=>{
  if(!response.ok)throw new Error('The tree request failed.');
  return response.json();
@@ -14,7 +15,6 @@ if(!snapshot)throw new Error('The tree request failed.');
 const state=fromRows(snapshot.tree.seq,snapshot.entities),relations=relatives(state);
 const people=[...state.entities.values()].filter(p=>p.kind==='person'&&!p.deleted);
 const el=id=>document.getElementById(id),name=id=>fullName(state.entities.get(id)?.data||{});
-await document.fonts.load('600 15px "Atkinson Hyperlegible Next"').catch(()=>[]);
 const context=document.createElement('canvas').getContext('2d');
 context.font=`600 15px ${getComputedStyle(document.body).fontFamily}`;
 const measure=text=>context.measureText(text).width;
@@ -152,4 +152,8 @@ if(people.length){
  history.replaceState(null,'',settingsUrl());
  addEventListener('popstate',restoreSettings);
  el('share').disabled=false;
+ watchFontLoad(document.fonts,()=>{
+  context.font=`600 15px ${getComputedStyle(document.body).fontFamily}`;
+  draw();
+ });
 }else el('count').textContent='The tree has no people yet.';
