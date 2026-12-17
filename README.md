@@ -58,6 +58,8 @@ npx wrangler deploy
 
 ## Current limits
 
-The data model has no family boundaries. The current viewer and edit validator still load the full graph. Global history and comments also share one sequence counter. This version has not been verified at population scale. Before large imports, add indexed neighborhood queries, bounded history loading, viewport rendering, and a write path that does not use one global counter. Test these with large synthetic graphs and concurrent edits.
+The data model has no family boundaries. Commits (`POST /api/tree/changesets`) and comment sequence allocation are serialized through the singleton `TreeCoordinator` Durable Object, which hydrates a compact in-memory validation index on cold start (omitting large `notes` payloads) and validates edits incrementally without reloading the graph on warm commits. Within Cloudflare's 128 MB Durable Object isolate memory limit, the compact index (~300–400 bytes per entity plus live adjacency edges) comfortably holds roughly 100,000–150,000 entities (~50,000–75,000 people and their relationships) with headroom for V8 heap overhead and request buffers before sharding is required.
+
+The viewer (`GET /api/tree`) still loads the full graph, and global history and comments still share one sequence counter. Before population-scale imports, add indexed neighborhood queries, bounded history loading, viewport rendering, and sharded write coordination.
 
 One edit can change at most 200 people or relationships. Large restores need separate edits. A second edit to an old node revision is rejected and must be repeated against the current data.

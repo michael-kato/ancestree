@@ -5,7 +5,7 @@ export class Invalid extends Error {}
 export class Conflict extends Error {}
 export class Forbidden extends Error {}
 
-const MAX_OPS = 200;
+export const MAX_OPS = 200;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DATE = /^\d{4}(-\d{2}(-\d{2})?)?$/;
 const KEYFRAME_EVERY = 100;
@@ -25,6 +25,27 @@ export function fromRows(seq, rows) {
   return { seq, entities: new Map(rows.map((r) => [r.id, r])) };
 }
 
+function nextEntity(op, prev, cs) {
+  return {
+    id: op.entity_id,
+    kind: op.kind,
+    rev: op.rev,
+    data: op.data,
+    deleted: op.deleted ? 1 : 0,
+    created_by: prev?.created_by || op.created_by || cs.user_id,
+    created_seq: prev ? prev.created_seq : cs.seq,
+    seq: cs.seq,
+  };
+}
+
+function applyInto(entities, cs) {
+  for (const op of cs.ops) {
+    const prev = entities.get(op.entity_id);
+    if (prev && prev.rev >= op.rev) continue; // already have this or a newer version
+    entities.set(op.entity_id, nextEntity(op, prev, cs));
+  }
+}
+
 // cs: { seq, ops: [{ entity_id, kind, rev, data, deleted }] }
 export function apply(state, cs) {
   let entities = null;
@@ -32,16 +53,7 @@ export function apply(state, cs) {
     const prev = (entities || state.entities).get(op.entity_id);
     if (prev && prev.rev >= op.rev) continue; // already have this or a newer version
     entities ||= new Map(state.entities);
-    entities.set(op.entity_id, {
-      id: op.entity_id,
-      kind: op.kind,
-      rev: op.rev,
-      data: op.data,
-      deleted: op.deleted ? 1 : 0,
-      created_by: prev?.created_by || op.created_by || cs.user_id,
-      created_seq: prev ? prev.created_seq : cs.seq,
-      seq: cs.seq,
-    });
+    entities.set(op.entity_id, nextEntity(op, prev, cs));
   }
   if (!entities) return cs.seq > state.seq ? { seq: cs.seq, entities: state.entities } : state;
   return { seq: Math.max(state.seq, cs.seq), entities };
@@ -69,12 +81,12 @@ function oneOf(v, allowed, field) {
   return s;
 }
 
-function ref(v, field) {
+export function ref(v, field) {
   if (typeof v !== 'string' || !ID.test(v)) throw new Invalid(`${field} must be an id`);
   return v;
 }
 
-function clean(kind, d) {
+export function clean(kind, d) {
   if (!d || typeof d !== 'object') throw new Invalid('data is required');
   if (kind === 'person') {
     const out = {};
@@ -196,20 +208,29 @@ export function relationshipDistances(state, focus) {
   const person = state.entities.get(focus);
   if (!isLive(person) || person.kind !== 'person') return distances;
   const { parents, children, partners } = relatives(state);
+  const groups = [parents, children, partners];
   const queue = [focus];
   distances.set(focus, 0);
   for (const id of queue) {
-    const neighbors = [...(parents.get(id) || []), ...(children.get(id) || []), ...(partners.get(id) || [])];
-    for (const next of neighbors) {
-      if (distances.has(next.id)) continue;
-      distances.set(next.id, distances.get(id) + 1);
-      queue.push(next.id);
+    const nextDistance = distances.get(id) + 1;
+    for (const group of groups) {
+      const neighbors = group.get(id);
+      if (!neighbors) continue;
+      for (const next of neighbors) {
+        if (distances.has(next.id)) continue;
+        distances.set(next.id, nextDistance);
+        queue.push(next.id);
+      }
     }
   }
   return distances;
 }
 
+const relativesCache = new WeakMap();
+
 export function relatives(state) {
+  const cached = relativesCache.get(state);
+  if (cached) return cached;
   const parents = new Map(), children = new Map(), partners = new Map();
   const push = (m, k, v) => (m.has(k) ? m.get(k).push(v) : m.set(k, [v]));
   for (const e of state.entities.values()) {
@@ -222,7 +243,9 @@ export function relatives(state) {
       push(partners, e.data.b, { edge: e.id, id: e.data.a, type: e.data.type });
     }
   }
-  return { parents, children, partners };
+  const result = { parents, children, partners };
+  relativesCache.set(state, result);
+  return result;
 }
 
 // Ops linking `from` to `to` as dir ('parent' | 'child' | 'partner') of `from`. `to` may be a
@@ -267,6 +290,7 @@ export function revertOps(current, target, ids) {
 
 // Random access into a changeset log: at(i) is the tree after the first i changesets.
 export class Replayer {
+  #last = null;
   constructor(log = []) {
     this.log = [];
     this.keyframes = [emptyState()];
@@ -285,13 +309,24 @@ export class Replayer {
   }
   at(i) {
     const n = Math.max(0, Math.min(i, this.log.length));
+    if (this.#last && this.#last.index === n) return this.#last.state;
     const k = Math.min(Math.floor(n / KEYFRAME_EVERY), this.keyframes.length - 1);
-    return this.#build(this.keyframes[k], k * KEYFRAME_EVERY, n);
+    const kfIndex = k * KEYFRAME_EVERY;
+    const useCached = this.#last && this.#last.index < n && this.#last.index > kfIndex;
+    const state = this.#build(useCached ? this.#last.state : this.keyframes[k], useCached ? this.#last.index : kfIndex, n);
+    this.#last = { index: n, state };
+    return state;
   }
   #build(state, from, to) {
-    let s = state;
-    for (let i = from; i < to; i++) s = apply(s, this.log[i]);
-    return s;
+    if (from >= to) return state;
+    const entities = new Map(state.entities);
+    let seq = state.seq;
+    for (let i = from; i < to; i++) {
+      const cs = this.log[i];
+      applyInto(entities, cs);
+      if (cs.seq > seq) seq = cs.seq;
+    }
+    return { seq, entities };
   }
 }
 
