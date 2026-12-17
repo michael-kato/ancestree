@@ -3,6 +3,7 @@ import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
 import * as T from './tree.js';
 import * as G from './view.js';
 import { familyLayout } from './layout.js';
+import { TABLIST_LABEL, TABPANEL_ID, renderTablist } from './tabs.js';
 
 const PHOTO = 40;
 const PORTS = ['top', 'bottom', 'left', 'right'];
@@ -284,8 +285,8 @@ function buildWorkspace() {
     h('button', { type: 'button', 'aria-label': 'Zoom in', onclick: () => zoomBy(1 / 0.6) }, '+'),
     h('button', { type: 'button', onclick: () => fitView(V.layout, 250) }, 'Fit tree'));
   V.el.stage = h('main', { class: 'stage ground' }, V.el.svg.node(), V.el.empty, V.el.player, zoomControls);
-  V.el.tabs = h('nav', { class: 'tabs', role: 'tablist' });
-  V.el.body = h('div', { class: 'panel-body' });
+  V.el.tabs = h('nav', { class: 'tabs', role: 'tablist', 'aria-label': TABLIST_LABEL });
+  V.el.body = h('div', { class: 'panel-body', id: TABPANEL_ID, role: 'tabpanel' });
   root.replaceChildren(h('div', { class: 'app' },
     h('header', { class: 'bar' },
       h('a', { class: 'home', href: '/', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Ancestree'),
@@ -844,16 +845,22 @@ function ingest(changesets, notes) {
 
 const threadKey = () => (V.tab === 'person' ? V.selected : V.tab === 'chat' ? '' : null);
 
-function renderPanel() {
+function renderPanel(opts) {
   const tabs = [
     V.selected && ['person', V.state.entities.get(V.selected)?.data.given || nameOf(V.state.entities.get(V.selected))],
     ['chat', 'Chat'], ['history', 'History'],
   ].filter(Boolean);
-  V.el.tabs.replaceChildren(...tabs.map(([key, label]) => h('button', {
-    // The first-person form belongs to no tab.
-    role: 'tab', 'aria-selected': String(V.tab === key && V.form?.relation !== 'first'),
-    onclick: () => { V.tab = key; V.form = null; renderPanel(); },
-  }, clip(label, 18))));
+  // The first-person form belongs to no tab.
+  const activeKey = V.form?.relation === 'first' ? null : V.tab;
+  renderTablist({
+    tablist: V.el.tabs,
+    panel: V.el.body,
+    tabs: tabs.map(([key, label]) => [key, clip(label, 18)]),
+    activeKey,
+    focusTab: opts?.focusTab === true,
+    onSelect: (key, focusTab) => { V.tab = key; V.form = null; renderPanel({ focusTab }); },
+    h,
+  });
   const body = V.form ? formView() : { person: personView, chat: chatView, history: historyView }[V.tab]();
   fill(V.el.body, body);
 }
