@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as force from 'd3-force';
-import { familyLayout } from '../public/layout.js';
+import { familyLayout, layoutKey } from '../public/layout.js';
 import { familyGraph, fromRows } from '../public/tree.js';
 import { cardLayout, connectionPaths, fitTransform, ZOOM_EXTENT } from '../public/view.js';
 const person = (id) => ({id,kind:'person',deleted:0,created_seq:1,data:{given:id}});
@@ -89,3 +89,47 @@ test('family paths keep birth, adoptive, step, partner, and hidden-parent refere
  const noHub=new Map(pos);noHub.delete('u:a');
  assert.ok(connectionPaths(state,visible,noHub).every(p=>!p.d.includes('NaN')));
 });
+
+test('layoutKey ignores non-structural edits and detects card width or union changes', () => {
+ const base = fixture();
+ const g0 = familyGraph(base);
+ const measure = (s) => [...s].length * 8;
+ const cardsFrom = (g) => new Map(g.people.map((p) => [
+  p.id,
+  cardLayout(p.data.given || 'Unknown', p.data.death ? `${p.data.birth || '????'}–${p.data.death}` : '', Boolean(p.data.photo), measure),
+ ]));
+ const k0 = layoutKey(g0, cardsFrom(g0));
+
+ // Non-structural edits (notes, birth_place, sex, locked) preserve layoutKey.
+ const nonStructural = fromRows(2, [...base.entities.values()].map((e) => (
+  e.id === 'a' ? { ...e, rev: 2, data: { ...e.data, notes: 'Updated note', birth_place: 'Kyoto', sex: 'female', locked: true } } : e
+ )));
+ const g1 = familyGraph(nonStructural);
+ assert.equal(layoutKey(g1, cardsFrom(g1)), k0);
+
+ // Editing name, lifespan, or photo enough to change card width changes layoutKey.
+ const longName = fromRows(3, [...base.entities.values()].map((e) => (
+  e.id === 'a' ? { ...e, rev: 3, data: { ...e.data, given: 'An Extremely Long Given Name That Wraps Across Several Lines' } } : e
+ )));
+ const gLong = familyGraph(longName);
+ assert.notEqual(layoutKey(gLong, cardsFrom(gLong)), k0);
+
+ const withPhotoAndLifespan = fromRows(4, [...base.entities.values()].map((e) => (
+  e.id === 'a' ? { ...e, rev: 4, data: { ...e.data, given: 'Longer Name With Surname', birth: '1900', death: '1980', photo: 'img1' } } : e
+ )));
+ const gPhoto = familyGraph(withPhotoAndLifespan);
+ assert.notEqual(layoutKey(gPhoto, cardsFrom(gPhoto)), k0);
+
+ // Adding or changing a union changes layoutKey.
+ const extraUnion = fromRows(5, [...base.entities.values(), parent('ed', 'e', 'd')]);
+ const gUnion = familyGraph(extraUnion);
+ assert.notEqual(layoutKey(gUnion, cardsFrom(gUnion)), k0);
+
+ // Parent order in a union entry does not change layoutKey.
+ const reorderedParents = {
+  people: g0.people,
+  unions: g0.unions.map((u) => ({ ...u, parents: [...u.parents].reverse() })),
+ };
+ assert.equal(layoutKey(reorderedParents, cardsFrom(g0)), k0);
+});
+

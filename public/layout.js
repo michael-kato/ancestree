@@ -32,6 +32,13 @@ function radialSeeds(nodes, links) {
   }
 }
 
+export function layoutKey(graph, cards) {
+  return JSON.stringify([
+    graph.people.map((p) => [p.id, cards.get(p.id)?.width ?? 0]),
+    graph.unions.map((u) => [u.id, [...u.parents].sort(), u.children]),
+  ]);
+}
+
 export function familyLayout(graph, cards, force) {
   const nodes = graph.people.map((p) => ({ id: p.id, radius: cards.get(p.id).width / 2 }));
   nodes.push(...graph.unions.map((u) => ({ id: u.id, radius: 14 })));
