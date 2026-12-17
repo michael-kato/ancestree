@@ -6,8 +6,15 @@ import { database, register } from './database.js';
 async function setup() {
   const DB = database();
   for (const id of ['alice', 'bob']) await register(DB, id);
-  const env = { DB, MEDIA: { get: async (key) => ({ body: key, httpMetadata: { contentType: 'image/png' } }) } };
-  return { DB, request: async (path, { user, method = 'GET', body, origin = 'https://tree.test' } = {}) => {
+  const sent = [];
+  const env = {
+    DB,
+    MEDIA: { get: async (key) => ({ body: key, httpMetadata: { contentType: 'image/png' } }) },
+    EMAIL: { send: async (msg) => { sent.push(msg); } },
+    MAIL_FROM: 'ancestree@tree.test',
+    TURNSTILE_SECRET: 'test-secret',
+  };
+  return { DB, sent, request: async (path, { user, method = 'GET', body, origin = 'https://tree.test' } = {}) => {
     const headers = { origin, 'content-type': 'application/json' };
     if (user) headers.cookie = `sid=${user}`;
     return worker.fetch(new Request(`https://tree.test/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }), env);
@@ -61,4 +68,49 @@ test('comment authors keep edit and delete controls without a tree owner', async
   assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'bob', method: 'DELETE' })).status, 403);
   assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'alice', method: 'PATCH', body: { body: 'Updated' } })).status, 200);
   assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'alice', method: 'DELETE' })).status, 200);
+});
+
+test('magic-link login emits token in URL fragment and verify issues a session cookie', async () => {
+  const { sent, request } = await setup();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url) === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
+      return new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return realFetch(url);
+  };
+  try {
+    const loginRes = await request('/auth/login', {
+      method: 'POST',
+      body: { email: 'carol@example.com', turnstile: 'inert-test-token' },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(sent.length, 1);
+
+    const match = sent[0].text.match(/https:\/\/tree\.test\/auth[^\s]*/);
+    assert.ok(match, 'expected sign-in URL in email text');
+    const parsed = new URL(match[0]);
+    assert.equal(parsed.pathname, '/auth');
+    assert.equal(parsed.searchParams.get('token'), null);
+    const fragmentToken = new URLSearchParams(parsed.hash.slice(1)).get('token');
+    assert.ok(fragmentToken && fragmentToken.length >= 32, 'expected bearer token in URL fragment');
+
+    const verifyRes = await request('/auth/verify', {
+      method: 'POST',
+      body: { token: fragmentToken },
+    });
+    assert.equal(verifyRes.status, 200);
+    const setCookie = verifyRes.headers.get('set-cookie') || '';
+    assert.match(setCookie, /^sid=[^;]+;.*HttpOnly;.*Secure;/);
+    const { user } = await verifyRes.json();
+    assert.equal(user.email, 'carol@example.com');
+
+    const replayRes = await request('/auth/verify', {
+      method: 'POST',
+      body: { token: fragmentToken },
+    });
+    assert.equal(replayRes.status, 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

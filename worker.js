@@ -69,7 +69,7 @@ async function login(c) {
   }
   const token = newToken();
   await S.addLogin(env.DB, await hash(token), addr, c.now, c.now + LOGIN_MS);
-  const link = `${c.url.origin}/auth?token=${token}`;
+  const link = `${c.url.origin}/auth#token=${token}`;
   await S.sendMail(env, addr, 'Your Ancestree sign-in link',
     `Sign in to Ancestree:\n\n${link}\n\nThe link works once and expires in 15 minutes. If you didn't ask for it, ignore this email.`);
   return json({ ok: true });
