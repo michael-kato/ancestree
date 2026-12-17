@@ -27,16 +27,42 @@ function outside(polygon,circle) {
 }
 
 function split(controls) {
+  if(controls.length===4){
+    const [p0,p1,p2,p3]=controls;
+    const m01=[p0[0]+(p1[0]-p0[0])*0.5,p0[1]+(p1[1]-p0[1])*0.5];
+    const m12=[p1[0]+(p2[0]-p1[0])*0.5,p1[1]+(p2[1]-p1[1])*0.5];
+    const m23=[p2[0]+(p3[0]-p2[0])*0.5,p2[1]+(p3[1]-p2[1])*0.5];
+    const m012=[m01[0]+(m12[0]-m01[0])*0.5,m01[1]+(m12[1]-m01[1])*0.5];
+    const m123=[m12[0]+(m23[0]-m12[0])*0.5,m12[1]+(m23[1]-m12[1])*0.5];
+    const mid=[m012[0]+(m123[0]-m012[0])*0.5,m012[1]+(m123[1]-m012[1])*0.5];
+    return [[p0,m01,m012,mid],[mid,m123,m23,p3]];
+  }
   const left=[controls[0]],right=[controls.at(-1)];
   for(let row=controls;row.length>1;){row=row.slice(1).map((p,i)=>mix(row[i],p,0.5));left.push(row[0]);right.unshift(row.at(-1));}
   return [left,right];
 }
 
-function curveClear(controls,circles,depth=0) {
+function curveClear(controls,circles,depth=0,nodeIndex=null,target=null) {
+  if(depth===0&&nodeIndex){
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    for(let i=0;i<controls.length;i++){
+      const x=controls[i][0],y=controls[i][1];
+      if(x<minX)minX=x;
+      if(x>maxX)maxX=x;
+      if(y<minY)minY=y;
+      if(y>maxY)maxY=y;
+    }
+    circles=nodeIndex.queryCircles(minX-EPS,minY-EPS,maxX+EPS,maxY+EPS,target);
+    if(!circles.length)return true;
+  }
+  const start=controls[0],end=controls[controls.length-1];
+  for(let i=0;i<circles.length;i++){
+    const c=circles[i];
+    if(Math.hypot(start[0]-c.x,start[1]-c.y)-c.r<-EPS||Math.hypot(end[0]-c.x,end[1]-c.y)-c.r<-EPS)return false;
+  }
   const polygon=hull(controls),blocked=circles.filter(c=>!outside(polygon,c));
   if(!blocked.length)return true;
   if(depth===10)return false;
-  if(blocked.some(c=>segmentClearance(controls[0],controls[0],c)<-EPS||segmentClearance(controls.at(-1),controls.at(-1),c)<-EPS))return false;
   return split(controls).every(part=>curveClear(part,blocked,depth+1));
 }
 
@@ -44,13 +70,21 @@ function protectedCircles(nodes,incident) {
   return nodes.map(n=>({x:n.x,y:n.y,r:n.card.width/2+(incident.includes(n.id)?0:28)}));
 }
 
-export function clearCubicPath(segments,nodes,target) {
-  const circles=protectedCircles(nodes,[target]);
-  if(!segments.every(controls=>curveClear(controls,circles)))return null;
+export function formatCubicPath(segments) {
   return `M${segments[0][0]}`+segments.map(controls=>{
     const command=controls.length===2?'L':'C';
     return command+controls.slice(1).join(' ');
   }).join('');
+}
+
+export function clearCubicSegments(segments,nodes,target,nodeIndex=null) {
+  const circles=nodeIndex?null:protectedCircles(nodes,[target]);
+  return segments.every(controls=>curveClear(controls,circles,0,nodeIndex,target))?segments:null;
+}
+
+export function clearCubicPath(segments,nodes,target,nodeIndex=null) {
+  const clear=clearCubicSegments(segments,nodes,target,nodeIndex);
+  return clear?formatCubicPath(clear):null;
 }
 
 function corners(points,radius) {
