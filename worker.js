@@ -157,7 +157,9 @@ async function commit(c) {
 const after = (c, name) => Math.max(0, Number.parseInt(c.url.searchParams.get(name) || '0', 10) || 0);
 
 async function log(c) {
-  const sets = await S.changesets(c.env.DB, c.tree.id, after(c, 'after'), PAGE);
+  const cursor = after(c, 'after');
+  if (cursor >= c.tree.seq) return json({ changesets: [], more: false });
+  const sets = await S.changesets(c.env.DB, c.tree.id, cursor, PAGE);
   const full = sets.length === PAGE;
   // A full page can never change, so the browser may keep it forever.
   return json({ changesets: sets, more: full }, 200, full ? { 'cache-control': 'private, max-age=31536000, immutable' } : {});
@@ -165,6 +167,7 @@ async function log(c) {
 
 async function changes(c) {
   const since = after(c, 'since');
+  if (since >= c.tree.seq) return json({ changesets: [], comments: [], next: since, more: false });
   const [sets, notes] = await Promise.all([
     S.changesets(c.env.DB, c.tree.id, since, PAGE),
     S.commentsSince(c.env.DB, c.tree.id, since, PAGE),
