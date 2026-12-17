@@ -5,7 +5,7 @@ export class Invalid extends Error {}
 export class Conflict extends Error {}
 export class Forbidden extends Error {}
 
-const MAX_OPS = 200;
+export const MAX_OPS = 200;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DATE = /^\d{4}(-\d{2}(-\d{2})?)?$/;
 const KEYFRAME_EVERY = 100;
@@ -67,12 +67,12 @@ function oneOf(v, allowed, field) {
   return s;
 }
 
-function ref(v, field) {
+export function ref(v, field) {
   if (typeof v !== 'string' || !ID.test(v)) throw new Invalid(`${field} must be an id`);
   return v;
 }
 
-function clean(kind, d) {
+export function clean(kind, d) {
   if (!d || typeof d !== 'object') throw new Invalid('data is required');
   if (kind === 'person') {
     const out = {};
