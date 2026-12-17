@@ -241,8 +241,9 @@ async function treeScreen() {
     replayer: null, logLoading: null,
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null,
-    comments: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
+    comments: new Map(), commentsLoading: new Set(), drawn: null, drawToken: 0, fitted: false, sound: true,
     counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(),
+    renderedThreadListKey: null, renderedComposerKey: null, renderedForm: null,
   };
   buildWorkspace();
   draw({ fit: true });
@@ -267,7 +268,39 @@ function buildWorkspace() {
   V.el.svg.call(V.zoom).on('dblclick.zoom', null);
   V.el.svg.on('click', (ev) => { if (ev.target === V.el.svg.node()) { closeQuickAdd(); select(null); } });
   V.el.empty = h('div', { class: 'empty' });
-  V.el.player = h('div', { class: 'player', hidden: true });
+  const playerBtn = (label, path, onclick, cls = '') =>
+    h('button', { type: 'button', class: ('icon ' + cls).trim(), 'aria-label': label, title: label, onclick }, svgIcon(path));
+  V.el.stepBackBtn = playerBtn('Step back', ICON_STEP_BACK, () => {
+    const wasPlaying = V.playing;
+    V.playing = false;
+    if (wasPlaying) syncPlayButton();
+    seek(current() - 1);
+  });
+  V.el.playBtn = playerBtn('Play', ICON_PLAY, togglePlay, 'play');
+  V.el.playIconPath = V.el.playBtn.querySelector('path');
+  V.el.stepForwardBtn = playerBtn('Step forward', ICON_STEP_FORWARD, () => {
+    const wasPlaying = V.playing;
+    V.playing = false;
+    if (wasPlaying) syncPlayButton();
+    seek(current() + 1);
+  });
+  V.el.range = h('input', {
+    type: 'range', min: 0, max: 0, value: 0, step: 1, 'aria-label': 'Edit step',
+    oninput: (ev) => {
+      const wasPlaying = V.playing;
+      V.playing = false;
+      if (wasPlaying) syncPlayButton();
+      seek(Number(ev.target.value), 250);
+    },
+  });
+  V.el.speed = h('select', { 'aria-label': 'Speed', onchange: (ev) => (V.speed = Number(ev.target.value)) },
+    [1, 2, 4, 8, 16].map((s) => h('option', { value: s, selected: s === V.speed }, `${s}×`)));
+  V.el.caption = h('div', { class: 'caption', 'aria-live': 'polite' });
+  V.el.player = h('div', { class: 'player', hidden: true },
+    h('div', { class: 'controls' }, V.el.stepBackBtn, V.el.playBtn, V.el.stepForwardBtn),
+    V.el.range,
+    V.el.speed,
+    V.el.caption);
   V.el.find = h('select', { class: 'person-picker', 'aria-label': 'Find a person', onchange: (ev) => { if (ev.target.value) select(ev.target.value); ev.target.value = ''; } });
   V.el.overview = h('button', { class: 'btn quiet small', onclick: () => select(null) }, 'Clear selection');
   V.el.sound = h('button', { class: 'btn quiet small', 'aria-pressed': 'true', onclick: () => {
@@ -284,8 +317,36 @@ function buildWorkspace() {
     h('button', { type: 'button', 'aria-label': 'Zoom in', onclick: () => zoomBy(1 / 0.6) }, '+'),
     h('button', { type: 'button', onclick: () => fitView(V.layout, 250) }, 'Fit tree'));
   V.el.stage = h('main', { class: 'stage ground' }, V.el.svg.node(), V.el.empty, V.el.player, zoomControls);
-  V.el.tabs = h('nav', { class: 'tabs', role: 'tablist' });
-  V.el.body = h('div', { class: 'panel-body' });
+  const tabBtn = (key, label) => h('button', {
+    type: 'button',
+    role: 'tab',
+    'aria-selected': 'false',
+    onclick: () => { V.tab = key; V.form = null; renderPanel(); },
+  }, label);
+  V.el.tabButtons = {
+    person: tabBtn('person', ''),
+    chat: tabBtn('chat', 'Chat'),
+    history: tabBtn('history', 'History'),
+  };
+  V.el.tabs = h('nav', { class: 'tabs', role: 'tablist' },
+    V.el.tabButtons.person, V.el.tabButtons.chat, V.el.tabButtons.history);
+  V.el.formPanel = h('div', { class: 'panel-group', hidden: true });
+  V.el.personDetails = h('div', { class: 'panel-group', hidden: true });
+  V.el.chatIntro = h('p', { class: 'hint', hidden: true }, 'Discuss the shared tree. Select a person to comment on them.');
+  V.el.threadHeading = h('h3', {});
+  V.el.threadList = h('div', { class: 'thread-list' });
+  V.el.threadComposer = h('div', { class: 'thread-composer' });
+  V.el.threadSection = h('section', { class: 'section', hidden: true },
+    V.el.threadHeading, V.el.threadList, V.el.threadComposer);
+  V.el.personFooter = h('div', { hidden: true });
+  V.el.historyPanel = h('div', { class: 'panel-group', hidden: true });
+  V.el.body = h('div', { class: 'panel-body' },
+    V.el.formPanel,
+    V.el.personDetails,
+    V.el.chatIntro,
+    V.el.threadSection,
+    V.el.personFooter,
+    V.el.historyPanel);
   root.replaceChildren(h('div', { class: 'app' },
     h('header', { class: 'bar' },
       h('a', { class: 'home', href: '/', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Ancestree'),
@@ -667,28 +728,29 @@ function playerRange() {
   return [0, 0, 0];
 }
 
+const ICON_PLAY = 'M8 5l11 7-11 7z';
+const ICON_PAUSE = 'M7 5h4v14H7zM13 5h4v14h-4z';
+const ICON_STEP_BACK = 'M6 5h2v14H6zM18 5L9 12l9 7z';
+const ICON_STEP_FORWARD = 'M16 5h2v14h-2zM6 5l9 7-9 7z';
+
+function syncPlayButton() {
+  const label = V.playing ? 'Pause' : 'Play';
+  V.el.playBtn.setAttribute('aria-label', label);
+  V.el.playBtn.setAttribute('title', label);
+  V.el.playIconPath.setAttribute('d', V.playing ? ICON_PAUSE : ICON_PLAY);
+}
+
 function renderPlayer() {
   const p = V.el.player;
   if (V.mode === 'live') { p.hidden = true; return; }
   p.hidden = false;
   const [min, max, value] = playerRange();
-  const icon = (label, path, onclick, cls = '') =>
-    h('button', { class: 'icon ' + cls, 'aria-label': label, title: label, onclick }, svgIcon(path));
-  V.el.range = h('input', {
-    type: 'range', min, max, value, step: 1, 'aria-label': V.mode === 'replay' ? 'Edit step' : 'Year',
-    oninput: (ev) => { V.playing = false; seek(Number(ev.target.value), 250); },
-  });
-  V.el.playBtn = icon(V.playing ? 'Pause' : 'Play', V.playing ? 'M7 5h4v14H7zM13 5h4v14h-4z' : 'M8 5l11 7-11 7z', togglePlay, 'play');
-  V.el.caption = h('div', { class: 'caption', 'aria-live': 'polite' });
-  p.replaceChildren(
-    h('div', { class: 'controls' },
-      icon('Step back', 'M6 5h2v14H6zM18 5L9 12l9 7z', () => { V.playing = false; seek(current() - 1); }),
-      V.el.playBtn,
-      icon('Step forward', 'M16 5h2v14h-2zM6 5l9 7-9 7z', () => { V.playing = false; seek(current() + 1); })),
-    V.el.range,
-    h('select', { 'aria-label': 'Speed', onchange: (ev) => (V.speed = Number(ev.target.value)) },
-      [1, 2, 4, 8, 16].map((s) => h('option', { value: s, selected: s === V.speed }, `${s}×`))),
-    V.el.caption);
+  V.el.range.min = min;
+  V.el.range.max = max;
+  V.el.range.value = value;
+  V.el.range.setAttribute('aria-label', V.mode === 'replay' ? 'Edit step' : 'Year');
+  V.el.speed.value = String(V.speed);
+  syncPlayButton();
   renderCaption();
 }
 
@@ -815,6 +877,8 @@ async function poll() {
 
 function ingest(changesets, notes) {
   if (changesets.length) {
+    const selectedBefore = V.selected ? V.state.entities.get(V.selected) : null;
+    const wasSelectedLive = T.isLive(selectedBefore);
     const lit = new Set();
     for (const cs of changesets) {
       const before = V.state;
@@ -824,9 +888,30 @@ function ingest(changesets, notes) {
     }
     if (V.mode === 'live') draw({ highlight: lit });
     if (V.mode === 'replay') { V.el.range.max = V.replayer.length; renderCaption(); }
-    if (V.selected && !T.isLive(V.state.entities.get(V.selected))) { V.selected = null; V.tab = 'chat'; }
-    if (!V.form) renderPanel();
+    const selectedRemoved = Boolean(V.selected && !T.isLive(V.state.entities.get(V.selected)));
+    if (selectedRemoved) {
+      V.selected = null;
+      V.tab = 'chat';
+      if (V.form && V.form.relation !== 'first') V.form = null;
+    }
+    if (!V.form) {
+      syncTabs();
+      if (selectedRemoved) {
+        renderPanel();
+        if (wasSelectedLive) {
+          V.el.tabButtons.chat.focus();
+          toast(`${nameOf(selectedBefore)} was removed from the tree.`);
+        }
+      } else if (V.tab === 'person') {
+        renderPersonDetails();
+        const p = V.state.entities.get(V.selected);
+        if (T.isLive(p)) V.el.threadHeading.textContent = `Comments about ${T.displayName(p.data) || 'this person'}`;
+      } else if (V.tab === 'history') {
+        renderHistory();
+      }
+    }
   }
+  let activeThreadUpdated = false;
   for (const n of notes) {
     countNote(n);
     const key = n.target_id || '';
@@ -834,31 +919,90 @@ function ingest(changesets, notes) {
     if (!list) continue;
     const i = list.findIndex((x) => x.id === n.id);
     if (i >= 0) list[i] = n; else list.push(n);
-    if (threadKey() === key && !V.form) renderPanel();
+    if (threadKey() === key && !V.form) activeThreadUpdated = true;
   }
+  if (activeThreadUpdated) renderThreadForCurrentTab();
 }
 
 // ---------- side panel ----------
 
 const threadKey = () => (V.tab === 'person' ? V.selected : V.tab === 'chat' ? '' : null);
 
-function renderPanel() {
-  const tabs = [
-    V.selected && ['person', V.state.entities.get(V.selected)?.data.given || nameOf(V.state.entities.get(V.selected))],
-    ['chat', 'Chat'], ['history', 'History'],
-  ].filter(Boolean);
-  V.el.tabs.replaceChildren(...tabs.map(([key, label]) => h('button', {
-    // The first-person form belongs to no tab.
-    role: 'tab', 'aria-selected': String(V.tab === key && V.form?.relation !== 'first'),
-    onclick: () => { V.tab = key; V.form = null; renderPanel(); },
-  }, clip(label, 18))));
-  const body = V.form ? formView() : { person: personView, chat: chatView, history: historyView }[V.tab]();
-  fill(V.el.body, body);
+function syncTabs() {
+  const selectedEntity = V.selected ? V.state.entities.get(V.selected) : null;
+  const personBtn = V.el.tabButtons.person;
+  personBtn.hidden = !V.selected;
+  if (V.selected) {
+    const label = selectedEntity?.data.given || nameOf(selectedEntity);
+    personBtn.textContent = clip(label, 18);
+  }
+  // The first-person form belongs to no tab.
+  const active = V.form?.relation === 'first' ? null : V.tab;
+  for (const [key, btn] of Object.entries(V.el.tabButtons)) {
+    btn.setAttribute('aria-selected', String(active === key));
+  }
 }
 
-function personView() {
+function renderPanel() {
+  syncTabs();
+  if (V.form) {
+    V.el.personDetails.hidden = true;
+    V.el.chatIntro.hidden = true;
+    V.el.threadSection.hidden = true;
+    V.el.personFooter.hidden = true;
+    V.el.historyPanel.hidden = true;
+    V.el.formPanel.hidden = false;
+    if (V.renderedForm !== V.form) {
+      V.renderedForm = V.form;
+      fill(V.el.formPanel, formView());
+    }
+    return;
+  }
+  V.renderedForm = null;
+  V.el.formPanel.hidden = true;
+  V.el.formPanel.replaceChildren();
+
+  if (V.tab === 'person') {
+    V.el.chatIntro.hidden = true;
+    V.el.historyPanel.hidden = true;
+    V.el.personDetails.hidden = false;
+    const p = renderPersonDetails();
+    if (p) {
+      V.el.threadSection.hidden = false;
+      renderThread(p.id, `Comments about ${T.displayName(p.data) || 'this person'}`, 'Share a memory or ask a question');
+    } else {
+      V.el.threadSection.hidden = true;
+      V.el.personFooter.hidden = true;
+    }
+    return;
+  }
+
+  if (V.tab === 'chat') {
+    V.el.personDetails.hidden = true;
+    V.el.personFooter.hidden = true;
+    V.el.historyPanel.hidden = true;
+    V.el.chatIntro.hidden = false;
+    V.el.threadSection.hidden = false;
+    renderThread(null, 'Chat', 'Write a public message');
+    return;
+  }
+
+  V.el.personDetails.hidden = true;
+  V.el.chatIntro.hidden = true;
+  V.el.threadSection.hidden = true;
+  V.el.personFooter.hidden = true;
+  V.el.historyPanel.hidden = false;
+  renderHistory();
+}
+
+function renderPersonDetails() {
   const p = V.state.entities.get(V.selected);
-  if (!T.isLive(p)) return h('p', {}, 'This person was removed from the tree.');
+  if (!T.isLive(p)) {
+    fill(V.el.personDetails, h('p', {}, 'This person was removed from the tree.'));
+    V.el.personFooter.hidden = true;
+    V.el.personFooter.replaceChildren();
+    return null;
+  }
   const d = p.data;
   const { parents, children, partners } = T.relatives(V.state);
   const kinRow = (r, label) => h('li', {}, h('button', { class: 'link', onclick: () => select(r.id) }, nameOf(V.state.entities.get(r.id))), ' ', h('span', { class: 'rel' }, label));
@@ -868,7 +1012,7 @@ function personView() {
     ...(children.get(p.id) || []).map((r) => kinRow(r, r.type === 'birth' ? 'child' : `${r.type} child`)),
   ];
   const fact = (label, date, place) => (date || place) && h('p', {}, `${label} ${[formatDate(date), place && `in ${place}`].filter(Boolean).join(' ')}`);
-  return [
+  fill(V.el.personDetails,
     h('div', { class: 'person-head' },
       d.photo && h('img', { class: 'portrait', src: `/api/tree/media/${d.photo}`, alt: `Photo of ${nameOf(p)}` }),
       h('h2', {}, fullName(d) || 'Unknown'),
@@ -882,10 +1026,15 @@ function personView() {
     editor(p) && h('p', { class: 'hint' }, 'Tip: drag from the dots on a card to add relatives. Drop on another card to link two people.'),
     h('p', { class: 'hint' }, d.locked ? 'Locked. Only the node creator can edit this person and their relationships.' : 'Open to edits by any registered user.'),
     me?.user.id === p.created_by && V.mode === 'live' && h('button', { class: 'btn quiet small', onclick: () => toggleLock(p) }, d.locked ? 'Unlock node' : 'Lock node'),
-    kin.length > 0 && h('section', { class: 'section' }, h('h3', {}, 'Family'), h('ul', { class: 'kin' }, kin)),
-    threadSection(p.id, `Comments about ${T.displayName(d) || 'this person'}`, 'Share a memory or ask a question'),
-    editor(p) && V.mode === 'live' && h('div', {}, h('button', { class: 'btn danger small', onclick: () => removePerson(p) }, 'Remove from tree')),
-  ];
+    kin.length > 0 && h('section', { class: 'section' }, h('h3', {}, 'Family'), h('ul', { class: 'kin' }, kin)));
+  const canRemove = Boolean(editor(p) && V.mode === 'live');
+  V.el.personFooter.hidden = !canRemove;
+  if (canRemove) {
+    fill(V.el.personFooter, h('button', { class: 'btn danger small', onclick: () => removePerson(p) }, 'Remove from tree'));
+  } else {
+    V.el.personFooter.replaceChildren();
+  }
+  return p;
 }
 
 async function removePerson(p) {
@@ -893,39 +1042,114 @@ async function removePerson(p) {
   if (await commit(`Removed ${nameOf(p)}`, T.deleteOps(V.state, p.id))) select(null);
 }
 
-function chatView() {
-  return [
-    h('p', { class: 'hint' }, 'Discuss the shared tree. Select a person to comment on them.'),
-    threadSection(null, 'Chat', 'Write a public message'),
-  ];
+function renderThreadForCurrentTab() {
+  if (V.form) return;
+  if (V.tab === 'person') {
+    const p = V.state.entities.get(V.selected);
+    if (T.isLive(p)) renderThread(p.id, `Comments about ${T.displayName(p.data) || 'this person'}`, 'Share a memory or ask a question');
+  } else if (V.tab === 'chat') {
+    renderThread(null, 'Chat', 'Write a public message');
+  }
 }
 
-function threadSection(targetId, title, placeholder) {
+function renderThread(targetId, title, placeholder) {
   const key = targetId || '';
-  const box = h('section', { class: 'section' }, h('h3', {}, title));
+  V.el.threadHeading.textContent = title;
   const list = V.comments.get(key);
   if (!list) {
-    box.append(h('p', { class: 'hint' }, 'Loading comments…'));
-    api(`/tree/comments${targetId ? `?target=${targetId}` : ''}`).then(({ comments }) => {
-      V.comments.set(key, comments);
-      if (threadKey() === key) renderPanel();
-    }, (e) => toast(e.message, 'error'));
-    return box;
+    V.renderedThreadListKey = null;
+    V.renderedComposerKey = null;
+    fill(V.el.threadList, h('p', { class: 'hint' }, 'Loading comments…'));
+    V.el.threadComposer.hidden = true;
+    V.el.threadComposer.replaceChildren();
+    if (!V.commentsLoading.has(key)) {
+      V.commentsLoading.add(key);
+      const cur = V;
+      api(`/tree/comments${targetId ? `?target=${targetId}` : ''}`).then(({ comments }) => {
+        cur.commentsLoading.delete(key);
+        if (cur !== V) return;
+        V.comments.set(key, comments);
+        if (threadKey() === key && !V.form) renderThreadForCurrentTab();
+      }, (e) => {
+        cur.commentsLoading.delete(key);
+        toast(e.message, 'error');
+      });
+    }
+    return;
+  }
+  renderThreadList(targetId, list);
+  V.el.threadComposer.hidden = false;
+  if (V.renderedComposerKey !== key) {
+    V.renderedComposerKey = key;
+    fill(V.el.threadComposer,
+      me ? composer(targetId, null, placeholder) : h('p', { class: 'hint' }, h('a', { href: '/signin' }, 'Sign in to comment')));
+  }
+}
+
+function renderThreadList(targetId, list) {
+  const key = targetId || '';
+  if (V.renderedThreadListKey !== key) {
+    V.renderedThreadListKey = key;
+    V.el.threadList.replaceChildren();
   }
   const live = list.filter((n) => !n.deleted_at);
   const top = live.filter((n) => !n.parent_id || !live.some((x) => x.id === n.parent_id));
-  box.append(
-    top.length ? h('ul', { class: 'thread' }, top.map((n) => {
-      const replies = live.filter((x) => x.parent_id === n.id);
-      return h('li', {}, noteView(n, targetId), replies.length > 0 && h('ul', { class: 'replies' }, replies.map((r) => h('li', {}, noteView(r, targetId)))));
-    })) : h('p', { class: 'hint' }, 'No comments yet.'),
-    me ? composer(targetId, null, placeholder) : h('p', { class: 'hint' }, h('a', { href: '/signin' }, 'Sign in to comment')));
-  return box;
+  if (!top.length) {
+    fill(V.el.threadList, h('p', { class: 'hint' }, 'No comments yet.'));
+    return;
+  }
+  let ul = V.el.threadList.firstElementChild;
+  if (!ul || !ul.matches('ul.thread')) {
+    ul = h('ul', { class: 'thread' });
+    fill(V.el.threadList, ul);
+  }
+  const topIds = new Set(top.map((n) => n.id));
+  const existingTop = new Map();
+  for (const li of [...ul.children]) {
+    if (!topIds.has(li.dataset.noteId)) li.remove();
+    else existingTop.set(li.dataset.noteId, li);
+  }
+  for (const n of top) {
+    let li = existingTop.get(n.id);
+    if (li) {
+      updateNoteView(li._noteWrap, n);
+    } else {
+      const wrap = noteView(n, targetId);
+      const repliesUl = h('ul', { class: 'replies', hidden: true });
+      li = h('li', { 'data-note-id': n.id }, wrap, repliesUl);
+      li._noteWrap = wrap;
+      li._repliesUl = repliesUl;
+      ul.append(li);
+    }
+    const replies = live.filter((x) => x.parent_id === n.id);
+    const repliesUl = li._repliesUl;
+    repliesUl.hidden = replies.length === 0;
+    const replyIds = new Set(replies.map((r) => r.id));
+    const existingReplies = new Map();
+    for (const rLi of [...repliesUl.children]) {
+      if (!replyIds.has(rLi.dataset.noteId)) rLi.remove();
+      else existingReplies.set(rLi.dataset.noteId, rLi);
+    }
+    for (const r of replies) {
+      const rLi = existingReplies.get(r.id);
+      if (rLi) {
+        updateNoteView(rLi._noteWrap, r);
+      } else {
+        const wrap = noteView(r, targetId);
+        const newReply = h('li', { 'data-note-id': r.id }, wrap);
+        newReply._noteWrap = wrap;
+        repliesUl.append(newReply);
+      }
+    }
+  }
 }
 
-function noteView(n, targetId) {
+function renderNoteContent(wrap, n, targetId) {
   const mine = n.user_id === me?.user.id;
-  const wrap = h('div', {});
+  const author = h('strong', {}, n.user_name || 'Someone');
+  const timeEl = h('time', { datetime: new Date(n.created_at).toISOString(), title: when.format(n.created_at) }, ago(n.created_at));
+  const edited = h('span', { class: 'edited', hidden: !n.edited_at }, '(edited)');
+  const body = h('p', { class: 'note-body' }, n.body);
   const tools = h('div', { class: 'note-tools' },
     me && !n.parent_id && h('button', {
       class: 'link', onclick: () => {
@@ -935,14 +1159,29 @@ function noteView(n, targetId) {
         tools.after(reply);
       },
     }, 'Reply'),
-    mine && h('button', { class: 'link', onclick: () => editNote(wrap, n) }, 'Edit'),
+    mine && h('button', { class: 'link', onclick: () => editNote(wrap, n, targetId) }, 'Edit'),
     mine && h('button', { class: 'link', onclick: () => deleteNote(n) }, 'Delete'));
-  wrap.append(
-    h('div', { class: 'note-head' }, h('strong', {}, n.user_name || 'Someone'),
-      h('time', { datetime: new Date(n.created_at).toISOString(), title: when.format(n.created_at) }, ago(n.created_at)),
-      n.edited_at && h('span', { class: 'edited' }, '(edited)')),
-    h('p', { class: 'note-body' }, n.body), tools);
+  wrap._author = author;
+  wrap._time = timeEl;
+  wrap._edited = edited;
+  wrap._body = body;
+  wrap.replaceChildren(h('div', { class: 'note-head' }, author, timeEl, edited), body, tools);
+}
+
+function noteView(n, targetId) {
+  const wrap = h('div', {});
+  renderNoteContent(wrap, n, targetId);
   return wrap;
+}
+
+function updateNoteView(wrap, n) {
+  if (!wrap || wrap.dataset.editing === 'true') return;
+  wrap._author.textContent = n.user_name || 'Someone';
+  wrap._time.setAttribute('datetime', new Date(n.created_at).toISOString());
+  wrap._time.setAttribute('title', when.format(n.created_at));
+  wrap._time.textContent = ago(n.created_at);
+  wrap._edited.hidden = !n.edited_at;
+  wrap._body.textContent = n.body;
 }
 
 // onCancel makes it a dismissible reply box, focused on open.
@@ -955,9 +1194,11 @@ function composer(targetId, parentId, placeholder, onCancel) {
       try {
         const { comment } = await api(`/tree/comments`, { method: 'POST', body: { target: targetId, parent: parentId, body: text.value } });
         const list = V.comments.get(targetId || '');
-        if (!list.some((x) => x.id === comment.id)) list.push(comment);
+        if (list && !list.some((x) => x.id === comment.id)) list.push(comment);
         countNote(comment);
-        renderPanel();
+        if (onCancel) onCancel();
+        else text.value = '';
+        renderThreadForCurrentTab();
       } catch (e) { toast(e.message, 'error'); }
     },
   }, text, h('div', { class: 'row' }, h('button', { class: 'btn small' }, parentId ? 'Post reply' : 'Post comment'),
@@ -966,18 +1207,23 @@ function composer(targetId, parentId, placeholder, onCancel) {
   return form;
 }
 
-function editNote(wrap, n) {
+function editNote(wrap, n, targetId) {
+  wrap.dataset.editing = 'true';
   const text = h('textarea', { maxlength: 4000, 'aria-label': 'Edit comment', value: n.body });
+  const finish = () => {
+    delete wrap.dataset.editing;
+    renderNoteContent(wrap, n, targetId);
+  };
   wrap.replaceChildren(h('form', {
     class: 'composer', onsubmit: async (ev) => {
       ev.preventDefault();
       try {
         await api(`/tree/comments/${n.id}`, { method: 'PATCH', body: { body: text.value } });
         Object.assign(n, { body: text.value.trim(), edited_at: Date.now() });
-        renderPanel();
+        finish();
       } catch (e) { toast(e.message, 'error'); }
     },
-  }, text, h('div', { class: 'row' }, h('button', { class: 'btn small' }, 'Save comment'), h('button', { class: 'btn quiet small', type: 'button', onclick: renderPanel }, 'Cancel'))));
+  }, text, h('div', { class: 'row' }, h('button', { class: 'btn small' }, 'Save comment'), h('button', { class: 'btn quiet small', type: 'button', onclick: finish }, 'Cancel'))));
   text.focus();
 }
 
@@ -987,17 +1233,21 @@ async function deleteNote(n) {
     await api(`/tree/comments/${n.id}`, { method: 'DELETE' });
     n.deleted_at = Date.now();
     countNote(n);
-    renderPanel();
+    renderThreadForCurrentTab();
   } catch (e) { toast(e.message, 'error'); }
 }
 
-function historyView() {
+function renderHistory() {
   if (!V.replayer) {
-    loadLog().then(() => V?.tab === 'history' && renderPanel(), (e) => toast(e.message, 'error'));
-    return h('p', { class: 'hint' }, 'Loading history…');
+    fill(V.el.historyPanel, h('p', { class: 'hint' }, 'Loading history…'));
+    loadLog().then(() => V?.tab === 'history' && !V.form && renderHistory(), (e) => toast(e.message, 'error'));
+    return;
   }
   const log = V.replayer.log;
-  if (!log.length) return h('p', { class: 'hint' }, 'No edits yet. Every change anyone makes shows up here.');
+  if (!log.length) {
+    fill(V.el.historyPanel, h('p', { class: 'hint' }, 'No edits yet. Every change anyone makes shows up here.'));
+    return;
+  }
   const items = [];
   for (let i = log.length; i >= 1 && items.length < 300; i--) {
     const cs = log[i - 1];
@@ -1008,7 +1258,7 @@ function historyView() {
         h('button', { class: 'link', onclick: async () => { await setMode('replay'); seek(i, 300); } }, 'Show in Edits'),
         editor() && h('button', { class: 'link', onclick: () => undo(i) }, 'Undo'))));
   }
-  return [h('p', { class: 'hint' }, `${log.length} edits. Undo adds a new edit, so nothing is ever lost.`), h('ul', { class: 'history' }, items)];
+  fill(V.el.historyPanel, h('p', { class: 'hint' }, `${log.length} edits. Undo adds a new edit, so nothing is ever lost.`), h('ul', { class: 'history' }, items));
 }
 
 async function undo(step) {
