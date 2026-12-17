@@ -150,7 +150,7 @@ async function route() {
 // ---------- front screens ----------
 
 function frontScreen(...content) {
-  root.replaceChildren(h('div', { class: 'front ground' }, h('div', { class: 'front-inner' },
+  root.replaceChildren(h('main', { id: 'main-content', tabindex: '-1', class: 'front ground' }, h('div', { class: 'front-inner' },
     h('div', {}, h('h1', { class: 'wordmark' }, 'Ancestree'), h('p', { class: 'wordmark-sub' }, 'One human tree. Free to view. Open to registered contributors.')),
     ...content)));
 }
@@ -283,20 +283,25 @@ function buildWorkspace() {
     V.el.zoomLevel,
     h('button', { type: 'button', 'aria-label': 'Zoom in', onclick: () => zoomBy(1 / 0.6) }, '+'),
     h('button', { type: 'button', onclick: () => fitView(V.layout, 250) }, 'Fit tree'));
-  V.el.stage = h('main', { class: 'stage ground' }, V.el.svg.node(), V.el.empty, V.el.player, zoomControls);
+  V.el.stage = h('main', { id: 'main-content', tabindex: '-1', class: 'stage ground' }, h('h1', { class: 'sr-only' }, 'Ancestree'), V.el.svg.node(), V.el.empty, V.el.player, zoomControls);
   V.el.tabs = h('nav', { class: 'tabs', role: 'tablist' });
   V.el.body = h('div', { class: 'panel-body' });
-  root.replaceChildren(h('div', { class: 'app' },
-    h('header', { class: 'bar' },
-      h('a', { class: 'home', href: '/', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Ancestree'),
-      h('span', { class: 'spacer' }),
-      h('a', { class: 'btn quiet small', href: '/family-map/' }, 'Family map'),
-      V.el.find, V.el.overview, V.el.modes, V.el.sound,
-      editor() && h('button', { class: 'btn quiet small', onclick: () => { V.selected = null; openForm({ type: 'add', relation: 'first' }); } }, 'Add person'),
-      me ? h('button', { class: 'btn quiet small', onclick: signOut }, 'Sign out')
-        : h('a', { class: 'btn quiet small', href: '/signin', onclick: (ev) => { ev.preventDefault(); go('/signin'); } }, 'Sign in to edit')),
-    V.el.stage,
-    h('aside', { class: 'panel', 'aria-label': 'Details' }, V.el.tabs, V.el.body)));
+  root.replaceChildren(
+    h('a', {
+      class: 'skip-link', href: '#main-content',
+      onclick: (ev) => { ev.preventDefault(); V.el.stage.focus(); },
+    }, 'Skip to main content'),
+    h('div', { class: 'app' },
+      h('header', { class: 'bar' },
+        h('a', { class: 'home', href: '/', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Ancestree'),
+        h('span', { class: 'spacer' }),
+        h('a', { class: 'btn quiet small', href: '/family-map/' }, 'Family map'),
+        V.el.find, V.el.overview, V.el.modes, V.el.sound,
+        editor() && h('button', { class: 'btn quiet small', onclick: () => { V.selected = null; openForm({ type: 'add', relation: 'first' }); } }, 'Add person'),
+        me ? h('button', { class: 'btn quiet small', onclick: signOut }, 'Sign out')
+          : h('a', { class: 'btn quiet small', href: '/signin', onclick: (ev) => { ev.preventDefault(); go('/signin'); } }, 'Sign in to edit')),
+      V.el.stage,
+      h('aside', { class: 'panel', 'aria-label': 'Details' }, V.el.tabs, V.el.body)));
 }
 
 // ---------- canvas ----------
@@ -896,13 +901,13 @@ async function removePerson(p) {
 function chatView() {
   return [
     h('p', { class: 'hint' }, 'Discuss the shared tree. Select a person to comment on them.'),
-    threadSection(null, 'Chat', 'Write a public message'),
+    threadSection(null, 'Chat', 'Write a public message', 'h2'),
   ];
 }
 
-function threadSection(targetId, title, placeholder) {
+function threadSection(targetId, title, placeholder, heading = 'h3') {
   const key = targetId || '';
-  const box = h('section', { class: 'section' }, h('h3', {}, title));
+  const box = h('section', { class: 'section' }, h(heading, {}, title));
   const list = V.comments.get(key);
   if (!list) {
     box.append(h('p', { class: 'hint' }, 'Loading comments…'));
@@ -994,10 +999,10 @@ async function deleteNote(n) {
 function historyView() {
   if (!V.replayer) {
     loadLog().then(() => V?.tab === 'history' && renderPanel(), (e) => toast(e.message, 'error'));
-    return h('p', { class: 'hint' }, 'Loading history…');
+    return h('section', { class: 'section' }, h('h2', {}, 'History'), h('p', { class: 'hint' }, 'Loading history…'));
   }
   const log = V.replayer.log;
-  if (!log.length) return h('p', { class: 'hint' }, 'No edits yet. Every change anyone makes shows up here.');
+  if (!log.length) return h('section', { class: 'section' }, h('h2', {}, 'History'), h('p', { class: 'hint' }, 'No edits yet. Every change anyone makes shows up here.'));
   const items = [];
   for (let i = log.length; i >= 1 && items.length < 300; i--) {
     const cs = log[i - 1];
@@ -1008,7 +1013,7 @@ function historyView() {
         h('button', { class: 'link', onclick: async () => { await setMode('replay'); seek(i, 300); } }, 'Show in Edits'),
         editor() && h('button', { class: 'link', onclick: () => undo(i) }, 'Undo'))));
   }
-  return [h('p', { class: 'hint' }, `${log.length} edits. Undo adds a new edit, so nothing is ever lost.`), h('ul', { class: 'history' }, items)];
+  return h('section', { class: 'section' }, h('h2', {}, 'History'), h('p', { class: 'hint' }, `${log.length} edits. Undo adds a new edit, so nothing is ever lost.`), h('ul', { class: 'history' }, items));
 }
 
 async function undo(step) {
