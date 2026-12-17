@@ -63,6 +63,16 @@ export async function liveEntitiesRaw(db, treeId, { stripNotes = false } = {}) {
   return results;
 }
 
+export async function entityRows(db, treeId) {
+  const { results } = await db.prepare('SELECT id, kind, rev, data, deleted, created_by FROM entity WHERE tree_id = ?').bind(treeId).all();
+  return results;
+}
+
+export async function entityData(db, treeId, id) {
+  const row = await db.prepare('SELECT data FROM entity WHERE tree_id = ? AND id = ?').bind(treeId, id).first();
+  return row ? JSON.parse(row.data) : null;
+}
+
 export async function treeSeq(db, treeId) {
   const r = await db.prepare('SELECT seq FROM tree WHERE id = ?').bind(treeId).first();
   return r.seq;
