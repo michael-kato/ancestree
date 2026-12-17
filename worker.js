@@ -35,7 +35,7 @@ const LOGINS_PER_WINDOW = 3;
 const PAGE = 500;
 const SHARED_TREE_ID = 'human';
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
-const MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf'];
+const MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -294,12 +294,35 @@ async function deleteComment(c) {
   return json({ ok: true });
 }
 
+function matchesBytes(b, offset, sig) {
+  if (b.length < offset + sig.length) return false;
+  for (let i = 0; i < sig.length; i++) if (b[offset + i] !== sig[i]) return false;
+  return true;
+}
+
+function matchesImageMagic(type, buffer) {
+  const b = new Uint8Array(buffer);
+  switch (type) {
+    case 'image/jpeg':
+      return matchesBytes(b, 0, [0xff, 0xd8, 0xff]);
+    case 'image/png':
+      return matchesBytes(b, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case 'image/gif':
+      return matchesBytes(b, 0, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || matchesBytes(b, 0, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
+    case 'image/webp':
+      return matchesBytes(b, 0, [0x52, 0x49, 0x46, 0x46]) && matchesBytes(b, 8, [0x57, 0x45, 0x42, 0x50]);
+    default:
+      return false;
+  }
+}
+
 async function uploadMedia(c) {
-  const type = (c.req.headers.get('content-type') || '').split(';')[0].trim();
-  if (!MEDIA_TYPES.includes(type)) throw new HttpError(415, 'Upload a JPEG, PNG, WebP, GIF or PDF file');
+  const type = (c.req.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!MEDIA_TYPES.includes(type)) throw new HttpError(415, 'Upload a JPEG, PNG, WebP or GIF image');
   const bytes = await c.req.arrayBuffer();
   if (bytes.byteLength === 0) throw new HttpError(400, 'The file is empty');
   if (bytes.byteLength > MAX_MEDIA_BYTES) throw new HttpError(413, 'Files can be at most 10 MB');
+  if (!matchesImageMagic(type, bytes)) throw new HttpError(415, 'File content does not match its image type');
   const entity = c.url.searchParams.get('entity');
   const m = {
     id: crypto.randomUUID(), entity_id: entity ? id(entity, 'entity') : null, content_type: type,
@@ -312,15 +335,17 @@ async function uploadMedia(c) {
 async function getMedia(c) {
   const obj = await S.getMedia(c.env.DB, c.env.MEDIA, c.tree.id, id(c.params.id, 'id'));
   if (!obj) throw new HttpError(404, 'File not found');
-  return new Response(obj.body, {
-    headers: {
-      'content-type': obj.httpMetadata?.contentType || 'application/octet-stream',
-      'cache-control': 'private, max-age=31536000, immutable',
-      'x-content-type-options': 'nosniff',
-      'content-security-policy': 'sandbox',
-      etag: obj.httpEtag,
-    },
-  });
+  const contentType = obj.httpMetadata?.contentType || 'application/octet-stream';
+  const headers = {
+    'content-type': contentType,
+    'cache-control': 'private, max-age=31536000, immutable',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': 'sandbox',
+    etag: obj.httpEtag,
+  };
+  const mime = contentType.split(';')[0].trim().toLowerCase();
+  if (!MEDIA_TYPES.includes(mime)) headers['content-disposition'] = 'attachment';
+  return new Response(obj.body, { headers });
 }
 
 // Town, State, Country suggestions for birthplaces, from Photon (OpenStreetMap). Proxied so
