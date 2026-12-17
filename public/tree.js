@@ -27,10 +27,11 @@ export function fromRows(seq, rows) {
 
 // cs: { seq, ops: [{ entity_id, kind, rev, data, deleted }] }
 export function apply(state, cs) {
-  const entities = new Map(state.entities);
+  let entities = null;
   for (const op of cs.ops) {
-    const prev = entities.get(op.entity_id);
+    const prev = (entities || state.entities).get(op.entity_id);
     if (prev && prev.rev >= op.rev) continue; // already have this or a newer version
+    entities ||= new Map(state.entities);
     entities.set(op.entity_id, {
       id: op.entity_id,
       kind: op.kind,
@@ -42,6 +43,7 @@ export function apply(state, cs) {
       seq: cs.seq,
     });
   }
+  if (!entities) return cs.seq > state.seq ? { seq: cs.seq, entities: state.entities } : state;
   return { seq: Math.max(state.seq, cs.seq), entities };
 }
 

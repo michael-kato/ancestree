@@ -2,7 +2,7 @@
 import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
 import * as T from './tree.js';
 import * as G from './view.js';
-import { familyLayout } from './layout.js';
+import { familyLayout, layoutKey } from './layout.js';
 
 const PHOTO = 40;
 const PORTS = ['top', 'bottom', 'left', 'right'];
@@ -339,10 +339,12 @@ function shownState() {
   return { state: V.state };
 }
 
+let measureContext;
+
 function measureCards(people) {
-  const context = document.createElement('canvas').getContext('2d');
-  context.font = `600 15px ${getComputedStyle(document.body).fontFamily}`;
-  const measure = (text) => context.measureText(text).width;
+  measureContext ||= document.createElement('canvas').getContext('2d');
+  measureContext.font = `600 15px ${getComputedStyle(document.body).fontFamily}`;
+  const measure = (text) => measureContext.measureText(text).width;
   return new Map(people.map((person) => [person.id, G.cardLayout(fullName(person.data) || 'Unknown', T.lifespan(person.data), Boolean(person.data.photo), measure)]));
 }
 
@@ -357,11 +359,16 @@ async function draw({ highlight = new Set(), duration = 450, fit = false } = {})
   V.el.stage.classList.toggle('can-grow', editor() && V.mode === 'live');
   const { state, visible } = shownState();
   const g = T.familyGraph(state, visible);
-  const layoutGraph = V.mode === 'generations' ? T.familyGraph(state) : g;
   let cached = V.layoutCache?.state === state && V.layoutCache;
   if (!cached) {
+    const layoutGraph = V.mode === 'generations' ? T.familyGraph(state) : g;
     const cards = measureCards(layoutGraph.people);
-    cached = { state, cards, ...familyLayout(layoutGraph, cards, d3) };
+    const key = layoutKey(layoutGraph, cards);
+    if (V.layoutCache?.key === key) {
+      cached = { state, key, cards, layout: V.layoutCache.layout, pos: V.layoutCache.pos };
+    } else {
+      cached = { state, key, cards, ...familyLayout(layoutGraph, cards, d3) };
+    }
     V.layoutCache = cached;
   }
   if (!V || token !== V.drawToken) return;
@@ -816,16 +823,20 @@ async function poll() {
 function ingest(changesets, notes) {
   if (changesets.length) {
     const lit = new Set();
+    let changed = false;
     for (const cs of changesets) {
       const before = V.state;
       V.state = T.apply(V.state, cs);
-      if (V.state !== before) touched(cs, V.state).forEach((id) => lit.add(id));
+      if (V.state !== before) {
+        changed = true;
+        touched(cs, V.state).forEach((id) => lit.add(id));
+      }
       V.replayer?.push(cs);
     }
-    if (V.mode === 'live') draw({ highlight: lit });
+    if (changed && V.mode === 'live') draw({ highlight: lit });
     if (V.mode === 'replay') { V.el.range.max = V.replayer.length; renderCaption(); }
     if (V.selected && !T.isLive(V.state.entities.get(V.selected))) { V.selected = null; V.tab = 'chat'; }
-    if (!V.form) renderPanel();
+    if (!V.form && (changed || V.tab === 'history')) renderPanel();
   }
   for (const n of notes) {
     countNote(n);

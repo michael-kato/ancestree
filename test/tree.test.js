@@ -93,4 +93,29 @@ test('no-op edits are rejected and stale edits cannot replace newer data', () =>
   const older = T.apply(current, { seq: 1, user_id: 'bob', ops: [{ ...r, created_by: 'bob', data: { given: 'Bad' } }] });
   assert.equal(older.entities.get('a').data.given, 'A');
   assert.equal(older.entities.get('a').created_by, 'alice');
+  assert.equal(older, current);
+  assert.equal(older.entities, current.entities);
 });
+
+test('apply preserves state identity on no-op changesets and stays immutable on updates', () => {
+  const [r1] = T.validate(state(), [{ id: 'a', kind: 'person', base_rev: 0, data: { given: 'Alice' } }], 'alice');
+  const cs1 = { seq: 2, user_id: 'alice', ops: [r1] };
+  const s1 = T.apply(state(), cs1);
+  // Re-applying the exact same changeset returns the exact same state and entities Map.
+  const echoed = T.apply(s1, cs1);
+  assert.equal(echoed, s1);
+  assert.equal(echoed.entities, s1.entities);
+  // A no-op changeset with a higher seq advances seq without cloning the entities Map.
+  const advanced = T.apply(s1, { seq: 5, user_id: 'alice', ops: [r1] });
+  assert.notEqual(advanced, s1);
+  assert.equal(advanced.seq, 5);
+  assert.equal(advanced.entities, s1.entities);
+  // A real update allocates a new entities Map and leaves the prior state untouched.
+  const [r2] = T.validate(s1, [edit(s1.entities.get('a'), { given: 'Alicia' })], 'alice');
+  const s2 = T.apply(s1, { seq: 3, user_id: 'alice', ops: [r2] });
+  assert.notEqual(s2, s1);
+  assert.notEqual(s2.entities, s1.entities);
+  assert.equal(s1.entities.get('a').data.given, 'Alice');
+  assert.equal(s2.entities.get('a').data.given, 'Alicia');
+});
+
