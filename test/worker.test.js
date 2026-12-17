@@ -62,3 +62,110 @@ test('comment authors keep edit and delete controls without a tree owner', async
   assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'alice', method: 'PATCH', body: { body: 'Updated' } })).status, 200);
   assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'alice', method: 'DELETE' })).status, 200);
 });
+
+function trackQueries(DB) {
+  let count = 0;
+  const prepare = DB.prepare.bind(DB);
+  DB.prepare = (sql) => {
+    count += 1;
+    return prepare(sql);
+  };
+  return { count: () => count, reset: () => { count = 0; } };
+}
+
+test('idle changes and log requests short-circuit using loaded tree seq', async () => {
+  const { DB, request } = await setup();
+  const queries = trackQueries(DB);
+
+  // Empty tree (seq === 0): all cursors short-circuit to 1 D1 query (S.sharedTree).
+  for (const [path, expectedNext] of [
+    ['/tree/changes', 0],
+    ['/tree/changes?since=0', 0],
+    ['/tree/changes?since=-5', 0],
+    ['/tree/changes?since=abc', 0],
+    ['/tree/changes?since=7', 7],
+  ]) {
+    queries.reset();
+    const res = await request(path);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), null);
+    assert.deepEqual(await res.json(), { changesets: [], comments: [], next: expectedNext, more: false });
+    assert.equal(queries.count(), 1, `expected 1 query for idle ${path}`);
+  }
+
+  for (const path of ['/tree/log', '/tree/log?after=0', '/tree/log?after=-5', '/tree/log?after=abc', '/tree/log?after=7']) {
+    queries.reset();
+    const res = await request(path);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), null);
+    assert.deepEqual(await res.json(), { changesets: [], more: false });
+    assert.equal(queries.count(), 1, `expected 1 query for idle ${path}`);
+  }
+
+  // Advance tree seq to 2 via one changeset (seq 1) and one comment (seq 2).
+  assert.equal((await request('/tree/changesets', { user: 'alice', method: 'POST', body: { ops: [add('a')] } })).status, 201);
+  assert.equal((await request('/tree/comments', { user: 'alice', method: 'POST', body: { body: 'Hello' } })).status, 201);
+
+  // Non-idle requests still query D1 and return expected data.
+  queries.reset();
+  const nonIdleChanges = await request('/tree/changes?since=0');
+  assert.equal(nonIdleChanges.status, 200);
+  const nonIdleChangesBody = await nonIdleChanges.json();
+  assert.equal(nonIdleChangesBody.changesets.length, 1);
+  assert.equal(nonIdleChangesBody.comments.length, 1);
+  assert.equal(nonIdleChangesBody.next, 2);
+  assert.equal(nonIdleChangesBody.more, false);
+  assert.ok(queries.count() > 1, 'non-idle /tree/changes should query D1');
+
+  queries.reset();
+  const nonIdleLog = await request('/tree/log?after=0');
+  assert.equal(nonIdleLog.status, 200);
+  assert.equal(nonIdleLog.headers.get('cache-control'), null);
+  const nonIdleLogBody = await nonIdleLog.json();
+  assert.equal(nonIdleLogBody.changesets.length, 1);
+  assert.equal(nonIdleLogBody.more, false);
+  assert.ok(queries.count() > 1, 'non-idle /tree/log should query D1');
+
+  // Idle requests at since === c.tree.seq and since > c.tree.seq execute only 1 D1 query.
+  for (const [since, expectedNext] of [[2, 2], [10, 10]]) {
+    queries.reset();
+    const res = await request(`/tree/changes?since=${since}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), null);
+    assert.deepEqual(await res.json(), { changesets: [], comments: [], next: expectedNext, more: false });
+    assert.equal(queries.count(), 1, `expected 1 query for idle /tree/changes?since=${since}`);
+  }
+
+  for (const cursor of [2, 10]) {
+    queries.reset();
+    const res = await request(`/tree/log?after=${cursor}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), null);
+    assert.deepEqual(await res.json(), { changesets: [], more: false });
+    assert.equal(queries.count(), 1, `expected 1 query for idle /tree/log?after=${cursor}`);
+  }
+});
+
+test('100 idle polls execute 100 D1 queries for changes and log', async () => {
+  const { DB, request } = await setup();
+  assert.equal((await request('/tree/changesets', { user: 'alice', method: 'POST', body: { ops: [add('a')] } })).status, 201);
+  assert.equal((await request('/tree/comments', { user: 'alice', method: 'POST', body: { body: 'Hello' } })).status, 201);
+  const { tree } = await (await request('/tree')).json();
+  const queries = trackQueries(DB);
+
+  queries.reset();
+  for (let i = 0; i < 100; i++) {
+    const res = await request(`/tree/changes?since=${tree.seq}`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { changesets: [], comments: [], next: tree.seq, more: false });
+  }
+  assert.equal(queries.count(), 100);
+
+  queries.reset();
+  for (let i = 0; i < 100; i++) {
+    const res = await request(`/tree/log?after=${tree.seq}`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { changesets: [], more: false });
+  }
+  assert.equal(queries.count(), 100);
+});
