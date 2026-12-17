@@ -49,7 +49,15 @@ class HttpError extends Error {
 }
 
 const json = (data, status = 200, headers = {}) =>
-  new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...headers } });
+  new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'no-store',
+      ...headers,
+    },
+  });
 
 const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const newToken = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -186,7 +194,7 @@ async function getTree(c) {
   const view = c.url.searchParams.get('view') === 'map' ? 'map' : 'default';
   const versionKey = view === 'map' ? `${tree.seq}` : `${tree.seq}:${tree.comment_seq ?? 0}`;
   const etag = `"${tree.id}:${versionKey}:${view}"`;
-  const clientHeaders = { etag, 'cache-control': 'public, no-cache' };
+  const clientHeaders = { etag, 'cache-control': 'public, no-cache', 'x-content-type-options': 'nosniff' };
   if (etagMatches(c.req.headers.get('if-none-match'), etag)) {
     return new Response(null, { status: 304, headers: clientHeaders });
   }
