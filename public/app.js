@@ -330,8 +330,8 @@ function popSound() {
 }
 
 // What the canvas shows right now, depending on mode.
-function shownState() {
-  if (V.mode === 'replay' && V.replayer) return { state: V.replayer.at(V.frame) };
+function shownState(replayState) {
+  if (V.mode === 'replay' && V.replayer) return { state: replayState ?? V.replayer.at(V.frame) };
   if (V.mode === 'generations' && V.year != null) {
     const visible = new Set([...V.years].filter(([, y]) => y != null && y <= V.year).map(([id]) => id));
     return { state: V.state, visible };
@@ -351,11 +351,11 @@ function cardText(text, lines, x, y, step) {
     .attr('x', x).attr('dy', (_, i) => i ? step : 0).text((line) => line);
 }
 
-async function draw({ highlight = new Set(), duration = 450, fit = false } = {}) {
+async function draw({ highlight = new Set(), duration = 450, fit = false, state: replayState } = {}) {
   const token = ++V.drawToken;
   // Dots for growing the tree only make sense when editing the live tree.
   V.el.stage.classList.toggle('can-grow', editor() && V.mode === 'live');
-  const { state, visible } = shownState();
+  const { state, visible } = shownState(replayState);
   const g = T.familyGraph(state, visible);
   const layoutGraph = V.mode === 'generations' ? T.familyGraph(state) : g;
   let cached = V.layoutCache?.state === state && V.layoutCache;
@@ -738,8 +738,10 @@ async function seek(value, duration = 600) {
   const [min, max] = playerRange();
   const v = Math.max(min, Math.min(max, value));
   let highlight = new Set();
+  let state;
   if (V.mode === 'replay') {
-    if (v > V.frame && v - V.frame === 1) highlight = touched(V.replayer.log[v - 1], V.replayer.at(v));
+    state = V.replayer.at(v);
+    if (v > V.frame && v - V.frame === 1) highlight = touched(V.replayer.log[v - 1], state);
     V.frame = v;
   } else {
     if (v === V.year) return;
@@ -749,7 +751,7 @@ async function seek(value, duration = 600) {
   }
   if (V.el.range) V.el.range.value = v;
   renderCaption();
-  await draw({ highlight, duration });
+  await draw({ highlight, duration, state });
 }
 
 async function togglePlay() {
