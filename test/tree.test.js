@@ -84,6 +84,47 @@ test('distance uses the shortest recorded path, including partners and chosen pa
   assert.equal(T.relationshipDistances(state(...rows), 'b').get('e'), 1);
 });
 
+test('relatives memoizes per state and recomputes after apply', () => {
+  const edge = (id, kind, data) => ({ id, kind, rev: 1, deleted: 0, data });
+  const initial = state(person('a'), person('b'), person('c'), edge('ab', 'parent', { parent: 'a', child: 'b', type: 'birth' }));
+  const first = T.relatives(initial);
+  const second = T.relatives(initial);
+  assert.strictEqual(first, second);
+  assert.deepEqual(first.children.get('a').map((r) => r.id), ['b']);
+
+  const next = T.apply(initial, {
+    seq: 2,
+    user_id: 'alice',
+    ops: [{ entity_id: 'bc', kind: 'partner', rev: 1, deleted: 0, data: { a: 'b', b: 'c', type: 'married' } }],
+  });
+  const updated = T.relatives(next);
+  assert.notStrictEqual(updated, first);
+  assert.strictEqual(T.relatives(next), updated);
+  assert.deepEqual(updated.partners.get('b').map((r) => r.id), ['c']);
+  assert.equal(first.partners.has('b'), false);
+});
+
+test('relationshipDistances visits parents, children, then partners in order and ignores deleted focus', () => {
+  const edge = (id, kind, data) => ({ id, kind, rev: 1, deleted: 0, data });
+  const deleted = { ...person('gone'), deleted: 1 };
+  const graph = state(
+    person('focus'), person('parent'), person('child'), person('partner'), person('grandchild'), deleted,
+    edge('e1', 'partner', { a: 'focus', b: 'partner', type: 'married' }),
+    edge('e2', 'parent', { parent: 'focus', child: 'child', type: 'birth' }),
+    edge('e3', 'parent', { parent: 'parent', child: 'focus', type: 'birth' }),
+    edge('e4', 'parent', { parent: 'child', child: 'grandchild', type: 'birth' }),
+  );
+  assert.deepEqual([...T.relationshipDistances(graph, 'focus')], [
+    ['focus', 0],
+    ['parent', 1],
+    ['child', 1],
+    ['partner', 1],
+    ['grandchild', 2],
+  ]);
+  assert.equal(T.relationshipDistances(graph, 'gone').size, 0);
+  assert.equal(T.relationshipDistances(graph, 'e1').size, 0);
+});
+
 test('no-op edits are rejected and stale edits cannot replace newer data', () => {
   const [r] = T.validate(state(), [{ id: 'a', kind: 'person', base_rev: 0, data: { given: 'A' } }], 'alice');
   const current = T.apply(state(), { seq: 2, user_id: 'alice', ops: [r] });
