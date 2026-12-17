@@ -4,6 +4,7 @@ import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';
 import {describeRecord as formatRecord,bindEdgeAccessibility,renderConnectionPanel,renderRelativesList} from './records.js';
 import {watchFontLoad} from '../startup.js';
+import {panViewport,bindCanvasKeyboard,prefersReducedMotion} from '../viewport.js';
 const snapshot=await fetch('/api/tree?view=map').then(response=>{
  if(!response.ok)throw new Error('The tree request failed.');
  return response.json();
@@ -145,7 +146,11 @@ el('share').onclick=async()=>{
   el('share-status').textContent='Copy the link from the address bar.';
  }
 };
-el('fit').onclick=fit;el('out').onclick=()=>svg.call(zoom.scaleBy,0.7);el('in').onclick=()=>svg.call(zoom.scaleBy,1/0.7);
+const zoomBy=factor=>prefersReducedMotion()?svg.call(zoom.scaleBy,factor):svg.transition().duration(180).call(zoom.scaleBy,factor);
+const panBy=dir=>panViewport(svg,zoom,dir,{getScale:()=>transform.k});
+el('fit').onclick=fit;el('out').onclick=()=>zoomBy(0.7);el('in').onclick=()=>zoomBy(1/0.7);
+for(const dir of ['up','down','left','right'])el(`pan-${dir}`).onclick=()=>panBy(dir);
+bindCanvasKeyboard(svg.node(),{onPan:panBy,onZoomIn:()=>zoomBy(1/0.7),onZoomOut:()=>zoomBy(0.7),onFit:fit});
 let initial=true;new ResizeObserver(()=>{if(chart&&!initial)fit();initial=false;}).observe(document.querySelector('.chart'));
 if(people.length){
  restoreSettings();

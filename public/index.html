@@ -123,12 +123,17 @@ fieldset.field > legend { padding: 0; margin-bottom: var(--s1); font-size: 14px;
 .modes button[aria-pressed="true"] { background: var(--prussian); color: var(--print); }
 
 .stage { position: relative; overflow: hidden; }
-.stage svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
-.stage svg:active { cursor: grabbing; }
-.zoom-controls { position: absolute; top: 12px; left: 12px; display: flex; align-items: center; border: 1px solid var(--rule); border-radius: 8px; background: var(--paper); overflow: hidden; }
-.zoom-controls button { min-width: 40px; min-height: 40px; padding: 0 12px; border: 0; background: none; cursor: pointer; }
+.stage > svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+.stage > svg:active { cursor: grabbing; }
+.stage > svg:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
+.zoom-controls { position: absolute; top: 12px; left: 12px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 3px; max-width: calc(100% - 24px); border: 1px solid var(--rule); border-radius: 10px; background: rgba(22, 32, 46, .95); box-shadow: 0 8px 24px -10px rgba(6, 18, 44, .7); }
+.zoom-controls button { display: inline-flex; align-items: center; justify-content: center; min-width: 40px; min-height: 40px; padding: 0 10px; border: 0; border-radius: 6px; background: none; cursor: pointer; font-size: 14px; font-weight: 600; }
 .zoom-controls button:hover { background: var(--paper-2); }
 .zoom-controls output { min-width: 58px; text-align: center; font-size: 13px; font-variant-numeric: tabular-nums; }
+.viewport-divider { width: 1px; height: 24px; background: var(--rule); margin: 0 4px; opacity: .7; }
+.pan-group { display: inline-flex; align-items: center; gap: 2px; }
+.pan-group button { padding: 0; }
+.pan-group svg { width: 16px; height: 16px; display: block; }
 .empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: var(--s5); pointer-events: none; }
 .empty > div { pointer-events: auto; display: grid; gap: var(--s4); justify-items: center; max-width: 34ch; font-size: 18px; }
 .empty .btn { background: var(--print); color: var(--prussian); border-color: var(--print); }
@@ -209,7 +214,13 @@ fieldset.field > legend { padding: 0; margin-bottom: var(--s1); font-size: 14px;
 .kin li { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s3); }
 .kin .link { text-align: left; overflow-wrap: anywhere; }
 .kin .rel { color: var(--ink-soft); font-size: 14px; }
-.actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.actions { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+.connect-toggle { min-height: 40px; min-width: 40px; padding: 0 var(--s3); font-size: 14px; }
+.connect-toggle.active { border-color: var(--sun); color: var(--sun); background: var(--paper-2); }
+.connect-card { background: #131b27; border: 1px solid var(--rule); border-radius: 10px; padding: var(--s4); display: grid; gap: var(--s3); }
+.connect-title { font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); }
+.connect-submit { background: var(--sun); border-color: var(--sun); color: #111b29; }
+.connect-submit:hover { filter: brightness(1.06); }
 
 .thread { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--s4); }
 .thread .replies { list-style: none; margin: var(--s3) 0 0; padding-left: var(--s4); border-left: 2px solid var(--rule); display: grid; gap: var(--s3); }
