@@ -1,6 +1,33 @@
 // Static files are served from public/ by Workers Assets.
 import * as S from './store.js';
-import { validate, fromRows, Invalid, Conflict, Forbidden } from './public/tree.js';
+import { Invalid, Conflict, Forbidden } from './public/tree.js';
+import { TreeCoordinator } from './coordinator.js';
+
+export { TreeCoordinator };
+
+const localCoordinators = new WeakMap();
+function coordinatorFor(env, treeId) {
+  if (env.TREE_COORDINATOR) {
+    return env.TREE_COORDINATOR.get(env.TREE_COORDINATOR.idFromName(treeId));
+  }
+  let byTree = localCoordinators.get(env.DB);
+  if (!byTree) {
+    byTree = new Map();
+    localCoordinators.set(env.DB, byTree);
+  }
+  if (!byTree.has(treeId)) byTree.set(treeId, new TreeCoordinator(null, env));
+  return byTree.get(treeId);
+}
+
+function coordinatorRequest(env, treeId, path, method, payload) {
+  return coordinatorFor(env, treeId).fetch(
+    new Request(`https://tree-coordinator${path}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  );
+}
 
 const MINUTE = 60_000, DAY = 86_400_000;
 const SESSION_MS = 30 * DAY, LOGIN_MS = 15 * MINUTE;
@@ -125,24 +152,22 @@ async function getTree(c) {
 }
 
 async function commit(c) {
-  const { env, tree } = c;
   const message = str(c.body.message || 'Edit', 'message', 1, 200);
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (attempt) await new Promise((r) => setTimeout(r, Math.random() * 50 * attempt));
-    const seq = await S.treeSeq(env.DB, tree.id);
-    const revs = validate(fromRows(seq, await S.entities(env.DB, tree.id)), c.body.ops, c.user.id);
-    const newSeq = await S.writeChangeset(env.DB, tree.id, seq, c.user.id, message, revs, c.now);
-    if (newSeq) {
-      return json({ changeset: { seq: newSeq, user_id: c.user.id, user_name: c.user.name, message, created_at: c.now, ops: revs } }, 201);
-    }
-  }
-  throw new HttpError(503, 'The tree is busy. Try again in a moment.');
+  return coordinatorRequest(c.env, c.tree.id, '/commit', 'POST', {
+    treeId: c.tree.id,
+    user: c.user,
+    message,
+    ops: c.body.ops,
+    now: c.now,
+  });
 }
 
 const after = (c, name) => Math.max(0, Number.parseInt(c.url.searchParams.get(name) || '0', 10) || 0);
 
 async function log(c) {
-  const sets = await S.changesets(c.env.DB, c.tree.id, after(c, 'after'), PAGE);
+  const cursor = after(c, 'after');
+  if (cursor >= c.tree.seq) return json({ changesets: [], more: false });
+  const sets = await S.changesets(c.env.DB, c.tree.id, cursor, PAGE);
   const full = sets.length === PAGE;
   // A full page can never change, so the browser may keep it forever.
   return json({ changesets: sets, more: full }, 200, full ? { 'cache-control': 'private, max-age=31536000, immutable' } : {});
@@ -150,6 +175,7 @@ async function log(c) {
 
 async function changes(c) {
   const since = after(c, 'since');
+  if (since >= c.tree.seq) return json({ changesets: [], comments: [], next: since, more: false });
   const [sets, notes] = await Promise.all([
     S.changesets(c.env.DB, c.tree.id, since, PAGE),
     S.commentsSince(c.env.DB, c.tree.id, since, PAGE),
@@ -176,7 +202,8 @@ async function addComment(c) {
     body: str(c.body.body, 'Comment', 1, 4000),
     created_at: c.now,
   };
-  await S.addComment(c.env.DB, c.tree.id, note);
+  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'POST', { treeId: c.tree.id, note });
+  if (!r.ok) return r;
   return json({ comment: { ...note, user_name: c.user.name } }, 201);
 }
 
@@ -190,13 +217,20 @@ async function ownComment(c) {
 
 async function editComment(c) {
   await ownComment(c);
-  await S.editComment(c.env.DB, c.tree.id, c.params.id, str(c.body.body, 'Comment', 1, 4000), c.now);
+  const body = str(c.body.body, 'Comment', 1, 4000);
+  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'PATCH', {
+    treeId: c.tree.id, id: c.params.id, body, now: c.now,
+  });
+  if (!r.ok) return r;
   return json({ ok: true });
 }
 
 async function deleteComment(c) {
   await ownComment(c);
-  await S.deleteComment(c.env.DB, c.tree.id, c.params.id, c.now);
+  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'DELETE', {
+    treeId: c.tree.id, id: c.params.id, now: c.now,
+  });
+  if (!r.ok) return r;
   return json({ ok: true });
 }
 
