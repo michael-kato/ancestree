@@ -250,7 +250,7 @@ async function treeScreen(data) {
     selected, tab: selected ? 'person' : 'chat', form: null,
     comments: new Map(), commentsLoading: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
     edgeRouter: createEdgeRouter(),
-    counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(),
+    counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(), distanceLabels: new Map(),
     renderedThreadListKey: null, renderedComposerKey: null, renderedForm: null,
   };
   const cur = V;
@@ -504,7 +504,7 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
         b.append('circle').attr('r', 11);
         b.append('text').attr('text-anchor', 'middle').attr('dy', 4);
         for (const side of PORTS) {
-          const port = body.append('g').attr('class', `port ${side}`)
+          const port = body.append('g').attr('class', `port ${side}`).attr('aria-hidden', 'true')
             .on('click', (ev) => ev.stopPropagation()).call(portDrag(side));
           port.append('circle').attr('class', 'hit').attr('r', 16);
           port.append('circle').attr('class', 'dot').attr('r', 6);
@@ -560,9 +560,21 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
   colorEdges(state, visible);
 }
 
+function computePersonAriaLabel(d, distanceLabel = V?.distanceLabels?.get(d.id)) {
+  return G.personAriaLabel({
+    name: fullName(d.data) || 'Unknown',
+    years: T.lifespan(d.data),
+    locked: Boolean(d.data.locked),
+    distanceLabel,
+    commentCount: V?.counts?.get(d.id) || 0,
+  });
+}
+
 function setBadge(g, d) {
-  const n = V.counts.get(d.id) || 0, years = T.lifespan(d.data);
-  g.attr('aria-label', [nameOf(d), years, n && `${n} ${n === 1 ? 'comment' : 'comments'}`].filter(Boolean).join(', '));
+  const n = V.counts.get(d.id) || 0;
+  const ariaLabel = computePersonAriaLabel(d);
+  g.attr('aria-label', ariaLabel);
+  g.select('title').text(ariaLabel);
   g.select('.badge').attr('display', n ? null : 'none').select('text').text(n > 99 ? '99+' : n || '');
 }
 
@@ -575,7 +587,7 @@ function countNote(n) {
   V.noteLive.set(n.id, live);
   if (live === was) return;
   V.counts.set(n.target_id, (V.counts.get(n.target_id) || 0) + (live ? 1 : -1));
-  V.el.people.selectAll('g.person').filter((d) => d.id === n.target_id).each(function (d) { setBadge(d3.select(this), d); });
+  V.el.people.selectAll('g.person:not(.exiting)').filter((d) => d.id === n.target_id).each(function (d) { setBadge(d3.select(this), d); });
 }
 
 // ---------- growing the tree from a card's dots ----------
@@ -722,16 +734,19 @@ function colorPeople(state, visible) {
   const { focus, distances, siblings, colors } = ctx;
   const filter = (id) => G.distanceFilter(distances.get(id), Boolean(focus));
   const from = nameOf(state.entities.get(focus));
+  V.distanceLabels = new Map();
   V.el.people.selectAll('g.person:not(.exiting)').each(function (d) {
     const distance = distances.get(d.id);
     const label = focus ? (distance == null ? `No recorded path to ${from}` : `${distance} relationship links from ${from}`) : 'Select this person to focus the tree';
+    V.distanceLabels.set(d.id, label);
+    const ariaLabel = computePersonAriaLabel(d, label);
     const g = d3.select(this);
     g.classed('selected', d.id === focus).classed('sibling', siblings.people.has(d.id))
       .style('--relation-color', G.colorCss(colors.get(d.id)))
       .attr('data-distance', distance).attr('tabindex', 0).attr('aria-hidden', null);
     g.select('.node').style('filter', siblings.people.has(d.id) ? 'none' : filter(d.id));
-    g.attr('aria-label', `${fullName(d.data) || 'Unknown'}. ${label}.${d.data.locked ? ' Locked.' : ''}`);
-    g.select('title').text(`${fullName(d.data) || 'Unknown'}: ${label}${d.data.locked ? '. Locked' : ''}`);
+    g.attr('aria-label', ariaLabel);
+    g.select('title').text(ariaLabel);
   });
   colorEdges(state, visible, ctx);
   V.el.overview.disabled = !focus;

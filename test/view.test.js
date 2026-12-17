@@ -98,3 +98,36 @@ test('sibling highlights include shared birth and adoptive parents only', () => 
   assert.deepEqual([...result.edges].sort(),['pb','qc']);
   assert.equal(V.siblingHighlights(graph,null).people.size,0);
 });
+
+test('personAriaLabel keeps visible card text contiguously at the start and includes metadata', () => {
+  assert.equal(
+    V.personAriaLabel({
+      name: 'Kenji Sato',
+      years: '1920–1995',
+      locked: true,
+      distanceLabel: '1 relationship links from Hana Sato',
+      commentCount: 2,
+    }),
+    'Kenji Sato, 1920–1995, Locked, 1 relationship links from Hana Sato, 2 comments',
+  );
+  assert.equal(
+    V.personAriaLabel({
+      name: 'Kenji Sato',
+      years: '',
+      locked: true,
+      distanceLabel: 'Select this person to focus the tree',
+      commentCount: 1,
+    }),
+    'Kenji Sato, Locked, Select this person to focus the tree, 1 comment',
+  );
+  assert.equal(
+    V.personAriaLabel({
+      name: '',
+      years: '',
+      locked: false,
+      distanceLabel: 'No recorded path to Hana Sato',
+      commentCount: 0,
+    }),
+    'Unknown, No recorded path to Hana Sato',
+  );
+});
