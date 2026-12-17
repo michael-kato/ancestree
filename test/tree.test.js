@@ -136,6 +136,7 @@ test('no-op edits are rejected and stale edits cannot replace newer data', () =>
   assert.equal(older.entities.get('a').created_by, 'alice');
 });
 
+<<<<<<< HEAD
 function makeReplayLog(count) {
   const log = [];
   const revs = new Map();
@@ -230,3 +231,25 @@ test('Replayer.push() keeps cache consistent on new changesets, keyframes, and d
   assert.deepEqual(before.entities, beforeEntries);
 });
 
+test('mergeState preserves deleted tombstones from replay history while keeping newer live revs', () => {
+  const replayer = new T.Replayer();
+  const cs1 = { seq: 1, user_id: 'alice', ops: [{ entity_id: 'a', kind: 'person', rev: 1, data: { given: 'A' }, deleted: 0 }] };
+  const cs2 = { seq: 2, user_id: 'alice', ops: [{ entity_id: 'a', kind: 'person', rev: 2, data: { given: 'A' }, deleted: 1 }] };
+  replayer.push(cs1);
+  replayer.push(cs2);
+
+  // Live-only snapshot loaded after deletion omits `a`.
+  const liveOnly = T.fromRows(2, []);
+  const merged = T.mergeState(replayer.at(replayer.length), liveOnly);
+  const ops = T.revertOps(merged, replayer.at(1), new Set(['a']));
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].id, 'a');
+  assert.equal(ops[0].base_rev, 2);
+
+  // If live state already has a newer local commit (rev 3), mergeState keeps rev 3.
+  const newerLive = T.fromRows(3, [{ id: 'a', kind: 'person', rev: 3, data: { given: 'A2' }, deleted: 0 }]);
+  const mergedNewer = T.mergeState(replayer.at(replayer.length), newerLive);
+  assert.equal(mergedNewer.seq, 3);
+  assert.equal(mergedNewer.entities.get('a').rev, 3);
+  assert.equal(mergedNewer.entities.get('a').deleted, 0);
+});

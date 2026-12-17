@@ -53,6 +53,16 @@ export async function entities(db, treeId) {
   return results.map(parse);
 }
 
+export async function liveEntitiesRaw(db, treeId, { stripNotes = false } = {}) {
+  const dataExpr = stripNotes
+    ? "CASE WHEN kind = 'person' THEN json_remove(data, '$.notes') ELSE data END AS data"
+    : 'data';
+  const { results } = await db.prepare(
+    `SELECT id, kind, rev, ${dataExpr}, deleted, created_seq, seq, created_by FROM entity WHERE tree_id = ? AND deleted = 0`,
+  ).bind(treeId).all();
+  return results;
+}
+
 export async function entityRows(db, treeId) {
   const { results } = await db.prepare('SELECT id, kind, rev, data, deleted, created_by FROM entity WHERE tree_id = ?').bind(treeId).all();
   return results;

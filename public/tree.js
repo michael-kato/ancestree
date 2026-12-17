@@ -25,6 +25,15 @@ export function fromRows(seq, rows) {
   return { seq, entities: new Map(rows.map((r) => [r.id, r])) };
 }
 
+export function mergeState(a, b) {
+  const entities = new Map(a.entities);
+  for (const [id, e] of b.entities) {
+    const cur = entities.get(id);
+    if (!cur || e.rev > cur.rev) entities.set(id, e);
+  }
+  return { seq: Math.max(a.seq, b.seq), entities };
+}
+
 function applyInto(entities, cs) {
   for (const op of cs.ops) {
     const prev = entities.get(op.entity_id);

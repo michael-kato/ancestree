@@ -3,7 +3,7 @@ import {fromRows,relatives,lifespan} from '../tree.js';
 import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';
 import {describeRecord as formatRecord,bindEdgeAccessibility,renderConnectionPanel,renderRelativesList} from './records.js';
-const snapshot=await fetch('/api/tree').then(response=>{
+const snapshot=await fetch('/api/tree?view=map').then(response=>{
  if(!response.ok)throw new Error('The tree request failed.');
  return response.json();
 }).catch(()=>{
