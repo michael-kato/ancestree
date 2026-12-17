@@ -58,7 +58,7 @@ async function verifyTurnstile(env, token, ip) {
   if (!out.success) throw new HttpError(400, "Confirm you're not a robot, then try again");
 }
 
-// Handlers. c = { req, env, url, params, now, user, tree, body }
+// Handlers. c = { req, env, ctx, url, params, now, user, tree, body }
 
 async function login(c) {
   const { env } = c;
@@ -106,14 +106,73 @@ async function renameMe(c) {
   return json({ user: { ...c.user, name } });
 }
 
+function etagMatches(header, etag) {
+  if (!header) return false;
+  if (header.trim() === '*') return true;
+  return header.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag);
+}
+
+function serializeEntityRaw(row) {
+  return `{"id":${JSON.stringify(row.id)},"kind":${JSON.stringify(row.kind)},"rev":${row.rev},"data":${row.data},"deleted":${row.deleted},"created_seq":${row.created_seq},"seq":${row.seq},"created_by":${JSON.stringify(row.created_by ?? null)}}`;
+}
+
 async function getTree(c) {
   // Read the sequence before entities so polling cannot miss an edit.
   const tree = c.tree;
-  const [entities, counts] = await Promise.all([
-    S.entities(c.env.DB, tree.id), S.commentCounts(c.env.DB, tree.id),
-  ]);
-  // The client treats comments created by now as already counted.
-  return json({ tree, entities, comment_counts: counts, now: c.now });
+  const view = c.url.searchParams.get('view') === 'map' ? 'map' : 'default';
+  const etag = `"${tree.id}:${tree.seq}:${view}"`;
+  const clientHeaders = { etag, 'cache-control': 'public, no-cache' };
+  if (etagMatches(c.req.headers.get('if-none-match'), etag)) {
+    return new Response(null, { status: 304, headers: clientHeaders });
+  }
+
+  const cache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+  const cacheKey = cache
+    ? new Request(`${c.url.origin}/__cache/tree/${encodeURIComponent(tree.id)}/${tree.seq}/${view}`)
+    : null;
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return new Response(cached.body, {
+        status: 200,
+        headers: { 'content-type': 'application/json', ...clientHeaders },
+      });
+    }
+  }
+
+  let body;
+  if (view === 'map') {
+    const rows = await S.liveEntitiesRaw(c.env.DB, tree.id, { stripNotes: true });
+    const entitiesJson = `[${rows.map(serializeEntityRaw).join(',')}]`;
+    body = `{"tree":${JSON.stringify(tree)},"entities":${entitiesJson},"now":${c.now}}`;
+  } else {
+    const [rows, counts] = await Promise.all([
+      S.liveEntitiesRaw(c.env.DB, tree.id),
+      S.commentCounts(c.env.DB, tree.id),
+    ]);
+    const entitiesJson = `[${rows.map(serializeEntityRaw).join(',')}]`;
+    // The client treats comments created by now as already counted.
+    body = `{"tree":${JSON.stringify(tree)},"entities":${entitiesJson},"comment_counts":${JSON.stringify(counts)},"now":${c.now}}`;
+  }
+
+  if (cache) {
+    const edgeResponse = new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        etag,
+        'cache-control': 'public, max-age=31536000, immutable',
+      },
+    });
+    const put = cache.put(cacheKey, edgeResponse);
+    if (c.ctx?.waitUntil) c.ctx.waitUntil(put);
+    else await put;
+  }
+
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'application/json', ...clientHeaders },
+  });
 }
 
 async function commit(c) {
@@ -265,7 +324,7 @@ const ROUTES = [
   pattern: new RegExp('^' + path.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'),
 }));
 
-async function handle(req, env) {
+async function handle(req, env, ctx) {
   const url = new URL(req.url);
   const candidates = ROUTES.filter((r) => r.pattern.test(url.pathname));
   if (!candidates.length) throw new HttpError(404, 'Not found');
@@ -274,7 +333,7 @@ async function handle(req, env) {
   // Cookie auth + same-origin check blocks cross-site form posts.
   if (req.method !== 'GET' && req.headers.get('origin') !== url.origin) throw new HttpError(403, 'Cross-site request blocked');
 
-  const c = { req, env, url, params: url.pathname.match(route.pattern).groups || {}, now: Date.now(), body: {} };
+  const c = { req, env, ctx, url, params: url.pathname.match(route.pattern).groups || {}, now: Date.now(), body: {} };
   if ((req.method === 'POST' || req.method === 'PATCH') && route.handler !== uploadMedia) {
     if (!(req.headers.get('content-type') || '').startsWith('application/json')) throw new HttpError(415, 'Send JSON');
     c.body = await req.json().catch(() => {
@@ -295,9 +354,9 @@ async function handle(req, env) {
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     try {
-      return await handle(req, env);
+      return await handle(req, env, ctx);
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.message }, e.status);
       if (e instanceof Forbidden) return json({ error: e.message }, 403);

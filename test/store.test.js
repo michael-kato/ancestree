@@ -34,3 +34,39 @@ test('new and migrated media use their stored object keys', async () => {
   assert.equal(await S.getMedia(db, bucket, 'human', 'missing'), null);
   assert.ok(objects.has('trees/human/media/photo'));
 });
+
+test('liveEntitiesRaw omits deleted rows, keeps raw JSON data, and optionally strips person notes', async () => {
+  const db = database();
+  await register(db, 'alice');
+  const create = T.validate(T.emptyState(), [
+    { id: 'p1', kind: 'person', base_rev: 0, data: { given: 'Ada', surname: 'Lovelace', notes: 'First programmer' } },
+    { id: 'p2', kind: 'person', base_rev: 0, data: { given: 'Charles', surname: 'Babbage', notes: 'Analytical engine' } },
+    { id: 'e1', kind: 'parent', base_rev: 0, data: { parent: 'p1', child: 'p2', type: 'birth' } },
+  ], 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 0, 'alice', 'Create', create, 1), 1);
+
+  const snapshot = T.fromRows(1, await S.entities(db, 'human'));
+  const del = T.validate(snapshot, T.deleteOps(snapshot, 'p2'), 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 1, 'alice', 'Delete p2', del, 2), 2);
+
+  // S.entities still includes deleted tombstones with parsed data for commit validation.
+  const all = await S.entities(db, 'human');
+  assert.equal(all.length, 3);
+  assert.equal(all.find((e) => e.id === 'p2').deleted, 1);
+  assert.equal(typeof all[0].data, 'object');
+
+  // liveEntitiesRaw omits deleted rows and returns raw JSON strings.
+  const raw = await S.liveEntitiesRaw(db, 'human');
+  assert.equal(raw.length, 1);
+  assert.equal(raw[0].id, 'p1');
+  assert.equal(typeof raw[0].data, 'string');
+  assert.equal(JSON.parse(raw[0].data).notes, 'First programmer');
+
+  // stripNotes removes notes from person rows without parsing in JS.
+  const slim = await S.liveEntitiesRaw(db, 'human', { stripNotes: true });
+  assert.equal(slim.length, 1);
+  assert.equal(typeof slim[0].data, 'string');
+  const parsedSlim = JSON.parse(slim[0].data);
+  assert.equal(parsedSlim.given, 'Ada');
+  assert.equal('notes' in parsedSlim, false);
+});

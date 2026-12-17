@@ -767,9 +767,11 @@ async function togglePlay() {
   if (cur === V) { V.playing = false; renderPlayer(); }
 }
 
+const currentStateWithHistory = () => (V.replayer ? T.mergeState(V.replayer.at(V.replayer.length), V.state) : V.state);
+
 async function restoreToFrame() {
   const target = V.replayer.at(V.frame);
-  const ops = T.revertOps(V.state, target);
+  const ops = T.revertOps(currentStateWithHistory(), target);
   if (!ops.length) return toast('The tree already looks like this step');
   if (!(await ask(`Restore the tree to step ${V.frame}?`, 'The tree will look the way it did at this step. This is saved as a new edit, so you can undo it later.', 'Restore tree'))) return;
   if (await commit(`Restored tree to step ${V.frame}`, ops)) setMode('live');
@@ -1013,7 +1015,7 @@ function historyView() {
 
 async function undo(step) {
   const cs = V.replayer.log[step - 1];
-  const ops = T.revertOps(V.state, V.replayer.at(step - 1), new Set(cs.ops.map((o) => o.entity_id)));
+  const ops = T.revertOps(currentStateWithHistory(), V.replayer.at(step - 1), new Set(cs.ops.map((o) => o.entity_id)));
   if (!ops.length) return toast('That edit is already undone');
   if (await commit(`Undid “${cs.message}”`, ops)) toast('Undone');
 }

@@ -2,7 +2,7 @@ import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
 import {fromRows,relatives,lifespan} from '../tree.js';
 import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';
-const snapshot=await fetch('/api/tree').then(response=>{
+const snapshot=await fetch('/api/tree?view=map').then(response=>{
  if(!response.ok)throw new Error('The tree request failed.');
  return response.json();
 }).catch(()=>{
