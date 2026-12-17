@@ -35,7 +35,6 @@ test('new and migrated media use their stored object keys', async () => {
   assert.ok(objects.has('trees/human/media/photo'));
 });
 
-<<<<<<< HEAD
 test('userByEmail upserts new and existing users in a single D1 query', async () => {
   const base = database();
   let queries = 0;
