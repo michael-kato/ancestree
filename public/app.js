@@ -1,5 +1,5 @@
 // Browser app: screens, tree canvas, replay/generations player, side panel, live polling.
-import * as d3 from 'https://cdn.jsdelivr.net/npm/d3@7.9.0/+esm';
+import * as d3 from './vendor/d3-7.9.0.esm.min.js';
 import * as T from './tree.js';
 import * as G from './view.js';
 import { familyLayout } from './layout.js';

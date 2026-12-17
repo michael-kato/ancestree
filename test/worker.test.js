@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
 import worker from '../worker.js';
 import { database, register } from './database.js';
 
@@ -62,3 +63,31 @@ test('comment authors keep edit and delete controls without a tree owner', async
   assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'alice', method: 'PATCH', body: { body: 'Updated' } })).status, 200);
   assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'alice', method: 'DELETE' })).status, 200);
 });
+
+test('json API responses include x-content-type-options nosniff and default no-store', async () => {
+  const { request } = await setup();
+  for (const [path, status] of [['/config', 200], ['/tree', 200], ['/me', 401], ['/does-not-exist', 404]]) {
+    const res = await request(path);
+    assert.equal(res.status, status, `${path}: expected ${status}, got ${res.status}`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${path}: missing nosniff`);
+    assert.equal(res.headers.get('cache-control'), 'no-store', `${path}: expected default no-store`);
+  }
+});
+
+test('static assets define security headers and vendor D3 locally', () => {
+  const headers = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8');
+  assert.match(headers, /^\s*Content-Security-Policy:\s*.+$/m);
+  assert.match(headers, /^\s*X-Content-Type-Options:\s*nosniff$/m);
+  assert.match(headers, /^\s*Referrer-Policy:\s*no-referrer$/m);
+  assert.match(headers, /^\s*X-Frame-Options:\s*DENY$/m);
+
+  const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const mapJs = readFileSync(new URL('../public/family-map/map.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(appJs, /cdn\.jsdelivr\.net/);
+  assert.doesNotMatch(mapJs, /cdn\.jsdelivr\.net/);
+  assert.match(appJs, /import \* as d3 from '\.\/vendor\/d3-7\.9\.0\.esm\.min\.js';/);
+  assert.match(mapJs, /import \* as d3 from '\.\.\/vendor\/d3-7\.9\.0\.esm\.min\.js';/);
+  assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.esm.min.js', import.meta.url)), true);
+  assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.LICENSE.txt', import.meta.url)), true);
+});
+
