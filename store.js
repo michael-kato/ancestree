@@ -19,10 +19,10 @@ export async function takeLogin(db, tokenHash, now) {
   return row && row.expires_at > now ? row.email : null;
 }
 
-export async function userByEmail(db, email, newId, now) {
-  await db.prepare('INSERT INTO users (id, email, created_at) VALUES (?, ?, ?) ON CONFLICT (email) DO NOTHING')
-    .bind(newId, email, now).run();
-  return db.prepare('SELECT id, email, name FROM users WHERE email = ?').bind(email).first();
+export function userByEmail(db, email, newId, now) {
+  return db.prepare(
+    'INSERT INTO users (id, email, created_at) VALUES (?, ?, ?) ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING id, email, name',
+  ).bind(newId, email, now).first();
 }
 
 export function setUserName(db, userId, name) {
