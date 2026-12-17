@@ -43,7 +43,7 @@ export function dropSession(db, tokenHash) {
 }
 
 export function sharedTree(db) {
-  return db.prepare("SELECT id, seq FROM tree WHERE id = 'human'").first();
+  return db.prepare("SELECT id, seq, comment_seq FROM tree WHERE id = 'human'").first();
 }
 
 // Versioned tree data
@@ -58,31 +58,51 @@ export async function treeSeq(db, treeId) {
   return r.seq;
 }
 
-const isStale = (e) => /NOT NULL constraint failed: changeset\.seq|UNIQUE constraint failed: revision/.test(String(e?.message));
+const isStale = (e) => /NOT NULL constraint failed: (?:changeset|revision)\.seq|UNIQUE constraint failed: revision/.test(String(e?.message));
 
-// Writes atomically only if the tree is still at expectedSeq; returns the new seq, or null if stale.
-export async function writeChangeset(db, treeId, expectedSeq, userId, message, revs, now) {
+// Writes atomically; structural edits guard on tree.seq = expectedSeq while attribute-only person edits guard per-entity rev.
+export async function writeChangeset(db, treeId, expectedSeq, userId, message, revs, now, { attributeOnly = false } = {}) {
   const seq = expectedSeq + 1;
-  const stmts = [
-    db.prepare(
-      'INSERT INTO changeset (tree_id, seq, user_id, message, created_at) VALUES (?1, (SELECT seq + 1 FROM tree WHERE id = ?1 AND seq = ?2), ?3, ?4, ?5)',
-    ).bind(treeId, expectedSeq, userId, message, now),
-    db.prepare('UPDATE tree SET seq = ? WHERE id = ?').bind(seq, treeId),
-  ];
+  const stmts = attributeOnly
+    ? [
+      db.prepare('UPDATE tree SET seq = seq + 1 WHERE id = ? RETURNING seq').bind(treeId),
+      db.prepare(
+        'INSERT INTO changeset (tree_id, seq, user_id, message, created_at) VALUES (?1, (SELECT seq FROM tree WHERE id = ?1), ?2, ?3, ?4)',
+      ).bind(treeId, userId, message, now),
+    ]
+    : [
+      db.prepare(
+        'INSERT INTO changeset (tree_id, seq, user_id, message, created_at) VALUES (?1, (SELECT seq + 1 FROM tree WHERE id = ?1 AND seq = ?2), ?3, ?4, ?5)',
+      ).bind(treeId, expectedSeq, userId, message, now),
+      db.prepare('UPDATE tree SET seq = ? WHERE id = ?').bind(seq, treeId),
+    ];
   for (const r of revs) {
     const data = JSON.stringify(r.data);
-    stmts.push(
-      db.prepare('INSERT INTO revision (tree_id, entity_id, rev, seq, kind, data, deleted) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .bind(treeId, r.entity_id, r.rev, seq, r.kind, data, r.deleted),
-      db.prepare(
-        `INSERT INTO entity (tree_id, id, kind, rev, data, deleted, created_seq, seq, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
-         ON CONFLICT (tree_id, id) DO UPDATE SET rev = excluded.rev, data = excluded.data, deleted = excluded.deleted, seq = excluded.seq`,
-      ).bind(treeId, r.entity_id, r.kind, r.rev, data, r.deleted, seq, r.created_by),
-    );
+    if (attributeOnly) {
+      const expectedRev = r.rev - 1;
+      stmts.push(
+        db.prepare(
+          `INSERT INTO revision (tree_id, entity_id, rev, seq, kind, data, deleted)
+           VALUES (?1, ?2, ?3, (SELECT t.seq FROM tree t JOIN entity e ON e.tree_id = t.id WHERE t.id = ?1 AND e.id = ?2 AND e.rev = ?4 AND e.kind = 'person' AND e.deleted = 0), ?5, ?6, ?7)`,
+        ).bind(treeId, r.entity_id, r.rev, expectedRev, r.kind, data, r.deleted),
+        db.prepare(
+          'UPDATE entity SET rev = ?1, data = ?2, deleted = ?3, seq = (SELECT seq FROM tree WHERE id = ?4) WHERE tree_id = ?4 AND id = ?5 AND rev = ?6',
+        ).bind(r.rev, data, r.deleted, treeId, r.entity_id, expectedRev),
+      );
+    } else {
+      stmts.push(
+        db.prepare('INSERT INTO revision (tree_id, entity_id, rev, seq, kind, data, deleted) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .bind(treeId, r.entity_id, r.rev, seq, r.kind, data, r.deleted),
+        db.prepare(
+          `INSERT INTO entity (tree_id, id, kind, rev, data, deleted, created_seq, seq, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
+           ON CONFLICT (tree_id, id) DO UPDATE SET rev = excluded.rev, data = excluded.data, deleted = excluded.deleted, seq = excluded.seq`,
+        ).bind(treeId, r.entity_id, r.kind, r.rev, data, r.deleted, seq, r.created_by),
+      );
+    }
   }
   try {
-    await db.batch(stmts);
-    return seq;
+    const results = await db.batch(stmts);
+    return attributeOnly ? results[0].results[0].seq : seq;
   } catch (e) {
     if (isStale(e)) return null;
     throw e;
@@ -139,28 +159,28 @@ export function comment(db, treeId, id) {
   return db.prepare('SELECT id, user_id, deleted_at FROM comment WHERE tree_id = ? AND id = ?').bind(treeId, id).first();
 }
 
-const bumpSeq = (db, treeId) => db.prepare('UPDATE tree SET seq = seq + 1 WHERE id = ?').bind(treeId);
-const nextSeq = '(SELECT seq + 1 FROM tree WHERE id = ?)';
+const bumpCommentSeq = (db, treeId) => db.prepare('UPDATE tree SET comment_seq = comment_seq + 1 WHERE id = ?').bind(treeId);
+const nextCommentSeq = '(SELECT comment_seq + 1 FROM tree WHERE id = ?)';
 
 export async function addComment(db, treeId, c) {
   await db.batch([
-    db.prepare(`INSERT INTO comment (tree_id, id, seq, target_id, parent_id, user_id, body, created_at) VALUES (?, ?, ${nextSeq}, ?, ?, ?, ?, ?)`)
+    db.prepare(`INSERT INTO comment (tree_id, id, seq, target_id, parent_id, user_id, body, created_at) VALUES (?, ?, ${nextCommentSeq}, ?, ?, ?, ?, ?)`)
       .bind(treeId, c.id, treeId, c.target_id, c.parent_id, c.user_id, c.body, c.created_at),
-    bumpSeq(db, treeId),
+    bumpCommentSeq(db, treeId),
   ]);
 }
 
 export async function editComment(db, treeId, id, body, now) {
   await db.batch([
-    db.prepare(`UPDATE comment SET body = ?, edited_at = ?, seq = ${nextSeq} WHERE tree_id = ? AND id = ?`).bind(body, now, treeId, treeId, id),
-    bumpSeq(db, treeId),
+    db.prepare(`UPDATE comment SET body = ?, edited_at = ?, seq = ${nextCommentSeq} WHERE tree_id = ? AND id = ?`).bind(body, now, treeId, treeId, id),
+    bumpCommentSeq(db, treeId),
   ]);
 }
 
 export async function deleteComment(db, treeId, id, now) {
   await db.batch([
-    db.prepare(`UPDATE comment SET deleted_at = ?, seq = ${nextSeq} WHERE tree_id = ? AND id = ?`).bind(now, treeId, treeId, id),
-    bumpSeq(db, treeId),
+    db.prepare(`UPDATE comment SET deleted_at = ?, seq = ${nextCommentSeq} WHERE tree_id = ? AND id = ?`).bind(now, treeId, treeId, id),
+    bumpCommentSeq(db, treeId),
   ]);
 }
 

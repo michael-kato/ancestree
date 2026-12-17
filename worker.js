@@ -116,14 +116,24 @@ async function getTree(c) {
   return json({ tree, entities, comment_counts: counts, now: c.now });
 }
 
+function isAttributeOnlyPersonEdit(state, revs) {
+  return revs.length > 0 && revs.every((r) => {
+    const cur = state.entities.get(r.entity_id);
+    return r.kind === 'person' && cur && !cur.deleted && !r.deleted && Boolean(cur.data.locked) === Boolean(r.data.locked);
+  });
+}
+
 async function commit(c) {
   const { env, tree } = c;
   const message = str(c.body.message || 'Edit', 'message', 1, 200);
   for (let attempt = 0; attempt < 5; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, Math.random() * 50 * attempt));
     const seq = await S.treeSeq(env.DB, tree.id);
-    const revs = validate(fromRows(seq, await S.entities(env.DB, tree.id)), c.body.ops, c.user.id);
-    const newSeq = await S.writeChangeset(env.DB, tree.id, seq, c.user.id, message, revs, c.now);
+    const state = fromRows(seq, await S.entities(env.DB, tree.id));
+    const revs = validate(state, c.body.ops, c.user.id);
+    const newSeq = await S.writeChangeset(env.DB, tree.id, seq, c.user.id, message, revs, c.now, {
+      attributeOnly: isAttributeOnlyPersonEdit(state, revs),
+    });
     if (newSeq) {
       return json({ changeset: { seq: newSeq, user_id: c.user.id, user_name: c.user.name, message, created_at: c.now, ops: revs } }, 201);
     }
@@ -142,15 +152,16 @@ async function log(c) {
 
 async function changes(c) {
   const since = after(c, 'since');
+  const rawCommentSince = c.url.searchParams.get('comment_since');
+  const commentSince = rawCommentSince == null || rawCommentSince === '' ? since : after(c, 'comment_since');
   const [sets, notes] = await Promise.all([
     S.changesets(c.env.DB, c.tree.id, since, PAGE),
-    S.commentsSince(c.env.DB, c.tree.id, since, PAGE),
+    S.commentsSince(c.env.DB, c.tree.id, commentSince, PAGE),
   ]);
-  // Changesets and comments share seq; a full page caps how far the next poll may skip.
-  const seqs = [since, ...sets.map((s) => s.seq), ...notes.map((n) => n.seq)];
-  const caps = [sets, notes].filter((l) => l.length === PAGE).map((l) => l[l.length - 1].seq);
-  const next = Math.min(Math.max(...seqs), ...caps);
-  return json({ changesets: sets.filter((s) => s.seq <= next), comments: notes.filter((n) => n.seq <= next), next, more: caps.length > 0 });
+  const next = sets.length ? sets[sets.length - 1].seq : since;
+  const nextComment = notes.length ? notes[notes.length - 1].seq : commentSince;
+  const more = sets.length === PAGE || notes.length === PAGE;
+  return json({ changesets: sets, comments: notes, next, next_comment: nextComment, more });
 }
 
 async function listComments(c) {

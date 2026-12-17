@@ -237,7 +237,7 @@ async function treeScreen() {
   const state = T.fromRows(data.tree.seq, data.entities), selected = G.defaultFocus(state);
   V = {
     tree: data.tree,
-    state, cursor: data.tree.seq,
+    state, cursor: data.tree.seq, commentCursor: data.tree.comment_seq ?? data.tree.seq,
     replayer: null, logLoading: null,
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null,
@@ -799,10 +799,11 @@ async function poll() {
   try {
     let more = true;
     while (more && cur === V) {
-      const r = await api(`/tree/changes?since=${cur.cursor}`);
+      const r = await api(`/tree/changes?since=${cur.cursor}&comment_since=${cur.commentCursor}`);
       if (cur !== V) return;
       ingest(r.changesets, r.comments);
       cur.cursor = r.next;
+      cur.commentCursor = r.next_comment ?? r.next;
       more = r.more;
     }
   } catch (e) {
