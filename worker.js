@@ -34,6 +34,8 @@ const SESSION_MS = 30 * DAY, LOGIN_MS = 15 * MINUTE;
 const LOGINS_PER_WINDOW = 3;
 const PAGE = 500;
 const SHARED_TREE_ID = 'human';
+const MAX_JSON_BYTES = 64 * 1024;
+const MAX_CHANGESET_BYTES = 1024 * 1024;
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -54,6 +56,40 @@ const newToken = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
 async function hash(token) {
   const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function readBoundedBytes(req, maxBytes, message) {
+  const contentLength = req.headers.get('content-length');
+  if (contentLength !== null) {
+    const declared = Number.parseInt(contentLength, 10);
+    if (!Number.isNaN(declared) && declared > maxBytes) throw new HttpError(413, message);
+  }
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new HttpError(413, message);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 function cookie(req, name) {
@@ -301,7 +337,7 @@ function matchesBytes(b, offset, sig) {
 }
 
 function matchesImageMagic(type, buffer) {
-  const b = new Uint8Array(buffer);
+  const b = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   switch (type) {
     case 'image/jpeg':
       return matchesBytes(b, 0, [0xff, 0xd8, 0xff]);
@@ -319,9 +355,8 @@ function matchesImageMagic(type, buffer) {
 async function uploadMedia(c) {
   const type = (c.req.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   if (!MEDIA_TYPES.includes(type)) throw new HttpError(415, 'Upload a JPEG, PNG, WebP or GIF image');
-  const bytes = await c.req.arrayBuffer();
+  const bytes = await readBoundedBytes(c.req, MAX_MEDIA_BYTES, 'Files can be at most 10 MB');
   if (bytes.byteLength === 0) throw new HttpError(400, 'The file is empty');
-  if (bytes.byteLength > MAX_MEDIA_BYTES) throw new HttpError(413, 'Files can be at most 10 MB');
   if (!matchesImageMagic(type, bytes)) throw new HttpError(415, 'File content does not match its image type');
   const entity = c.url.searchParams.get('entity');
   const m = {
@@ -378,7 +413,7 @@ const ROUTES = [
   ['PATCH', '/api/me', renameMe, 'user'],
   ['GET', '/api/places', places, 'user'],
   ['GET', '/api/tree', getTree, 'public', { tree: 'seq' }],
-  ['POST', '/api/tree/changesets', commit, 'user', { tree: 'seq' }],
+  ['POST', '/api/tree/changesets', commit, 'user', { tree: 'seq', maxBytes: MAX_CHANGESET_BYTES }],
   ['GET', '/api/tree/log', log, 'public', { tree: 'seq' }],
   ['GET', '/api/tree/changes', changes, 'public', { tree: 'seq' }],
   ['GET', '/api/tree/comments', listComments, 'public', { tree: 'id' }],
@@ -391,6 +426,7 @@ const ROUTES = [
   method, handler, access,
   tree: opts.tree || null,
   comment: Boolean(opts.comment),
+  maxBytes: opts.maxBytes ?? MAX_JSON_BYTES,
   pattern: new RegExp('^' + path.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'),
 }));
 
@@ -404,13 +440,6 @@ async function handle(req, env, ctx) {
   if (req.method !== 'GET' && req.headers.get('origin') !== url.origin) throw new HttpError(403, 'Cross-site request blocked');
 
   const c = { req, env, ctx, url, params: url.pathname.match(route.pattern).groups || {}, now: Date.now(), body: {} };
-  if ((req.method === 'POST' || req.method === 'PATCH') && route.handler !== uploadMedia) {
-    if (!(req.headers.get('content-type') || '').startsWith('application/json')) throw new HttpError(415, 'Send JSON');
-    c.body = await req.json().catch(() => {
-      throw new HttpError(400, 'Request body is not valid JSON');
-    });
-    if (!c.body || typeof c.body !== 'object' || Array.isArray(c.body)) throw new HttpError(400, 'Send a JSON object');
-  }
   const needsUser = route.access !== 'public';
   const token = needsUser ? cookie(req, 'sid') : null;
   if (needsUser && !token) throw new HttpError(401, 'Sign in to continue');
@@ -424,6 +453,16 @@ async function handle(req, env, ctx) {
   if (needsUser) {
     c.user = user;
     if (!c.user) throw new HttpError(401, 'Sign in to continue');
+  }
+  if ((req.method === 'POST' || req.method === 'PATCH') && route.handler !== uploadMedia) {
+    if (!(req.headers.get('content-type') || '').startsWith('application/json')) throw new HttpError(415, 'Send JSON');
+    const bytes = await readBoundedBytes(req, route.maxBytes, 'Request body is too large');
+    try {
+      c.body = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      throw new HttpError(400, 'Request body is not valid JSON');
+    }
+    if (!c.body || typeof c.body !== 'object' || Array.isArray(c.body)) throw new HttpError(400, 'Send a JSON object');
   }
   if (route.tree === 'seq') {
     c.tree = tree;
