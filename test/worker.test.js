@@ -86,6 +86,7 @@ async function setup({ db = countingDb(database()), media } = {}) {
   const DB = db;
   for (const id of ['alice', 'bob']) await register(DB, id);
   const objects = new Map();
+  const sent = [];
   const MEDIA = media || {
     async put(key, body, options = {}) {
       objects.set(key, { body: new Uint8Array(body), httpMetadata: options.httpMetadata || {}, httpEtag: `"${key}"` });
@@ -94,10 +95,17 @@ async function setup({ db = countingDb(database()), media } = {}) {
       return objects.get(key) || null;
     },
   };
-  const env = { DB, MEDIA };
+  const env = {
+    DB,
+    MEDIA,
+    EMAIL: { send: async (msg) => { sent.push(msg); } },
+    MAIL_FROM: 'ancestree@tree.test',
+    TURNSTILE_SECRET: 'test-secret',
+  };
   return {
     DB,
     MEDIA,
+    sent,
     env,
     request: async (path, { user, method = 'GET', body, origin = 'https://tree.test', contentType = 'application/json', rawBody, headers: extraHeaders = {}, ctx } = {}) => {
       const headers = { origin, ...extraHeaders };
@@ -1014,4 +1022,49 @@ test('invalid JSON returns 400 and legitimate large changesets within 1 MiB succ
     body: JSON.stringify({ ops }),
   }), env);
   assert.equal(okRes.status, 201, await okRes.clone().text());
+});
+
+test('magic-link login emits token in URL fragment and verify issues a session cookie', async () => {
+  const { sent, request } = await setup();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url) === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
+      return new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return realFetch(url);
+  };
+  try {
+    const loginRes = await request('/auth/login', {
+      method: 'POST',
+      body: { email: 'carol@example.com', turnstile: 'inert-test-token' },
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(sent.length, 1);
+
+    const match = sent[0].text.match(/https:\/\/tree\.test\/auth[^\s]*/);
+    assert.ok(match, 'expected sign-in URL in email text');
+    const parsed = new URL(match[0]);
+    assert.equal(parsed.pathname, '/auth');
+    assert.equal(parsed.searchParams.get('token'), null);
+    const fragmentToken = new URLSearchParams(parsed.hash.slice(1)).get('token');
+    assert.ok(fragmentToken && fragmentToken.length >= 32, 'expected bearer token in URL fragment');
+
+    const verifyRes = await request('/auth/verify', {
+      method: 'POST',
+      body: { token: fragmentToken },
+    });
+    assert.equal(verifyRes.status, 200);
+    const setCookie = verifyRes.headers.get('set-cookie') || '';
+    assert.match(setCookie, /^sid=[^;]+;.*HttpOnly;.*Secure;/);
+    const { user } = await verifyRes.json();
+    assert.equal(user.email, 'carol@example.com');
+
+    const replayRes = await request('/auth/verify', {
+      method: 'POST',
+      body: { token: fragmentToken },
+    });
+    assert.equal(replayRes.status, 400);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

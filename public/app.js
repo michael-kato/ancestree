@@ -135,8 +135,9 @@ async function route() {
   const url = new URL(location.href);
   try {
     if (url.pathname === '/auth') {
-      await api('/auth/verify', { method: 'POST', body: { token: url.searchParams.get('token') } });
+      const token = new URLSearchParams(url.hash.slice(1)).get('token') || url.searchParams.get('token') || '';
       history.replaceState(null, '', '/');
+      await api('/auth/verify', { method: 'POST', body: { token } });
       return route();
     }
     me = await api('/me').catch((e) => (e.status === 401 ? null : Promise.reject(e)));
