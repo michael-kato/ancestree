@@ -466,6 +466,9 @@ function createInstrumentedEnv() {
       edgeRouter: {
         route: edgeRouteImpl || ((_token, st, g, pos) => Promise.resolve(G.connectionPaths(st, g, pos))),
       },
+      layoutRunner: {
+        compute: (_token, layoutGraph, cards) => Promise.resolve(ctx.familyLayout(layoutGraph, cards)),
+      },
       el: {
         stage: new Element('main'),
         svg: makeSelection([svgEl]),
@@ -530,6 +533,7 @@ test('draw invokes relationshipDistances and siblingHighlights once when selecti
 
   env.resetCounts();
   const p1 = env.app.draw({ duration: 0 });
+  await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(env.getCounts(), { distCalls: 1, siblingCalls: 1 });
   resolveEdges();
   await p1;
@@ -538,6 +542,7 @@ test('draw invokes relationshipDistances and siblingHighlights once when selecti
   // Now change V.selected while awaiting edgePromise
   env.resetCounts();
   const p2 = env.app.draw({ duration: 0 });
+  await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(env.getCounts(), { distCalls: 1, siblingCalls: 1 });
   V.selected = 'p2';
   resolveEdges();

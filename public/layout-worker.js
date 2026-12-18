@@ -5,7 +5,7 @@ import {
   forceSimulation,
   forceX,
   forceY,
-} from './vendor/d3-7.9.0.esm.min.js';
+} from './vendor/d3-custom-7.9.0.esm.min.js';
 import { familyLayout } from './layout.js';
 
 const force = {
