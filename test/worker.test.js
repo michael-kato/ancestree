@@ -725,6 +725,129 @@ test('GET /api/tree?view=map omits comment_counts and person notes with separate
   });
 });
 
+test('GET /api/tree/log edge-caches full 500-changeset pages and bypasses cache for partial or empty pages', async () => {
+  await withMockCaches(async (cache) => {
+    const { DB, request } = await setup();
+    // Seed 520 changesets: seq 1..500 form a full page, seq 501..520 form a partial page.
+    // Include revisions with rich JSON payloads, special characters, deleted tombstones, null created_by, and zero-revision changesets.
+    DB.sqlite.exec('BEGIN');
+    const insertCs = DB.sqlite.prepare("INSERT INTO changeset (tree_id, seq, user_id, message, created_at) VALUES ('human', ?, 'alice', ?, ?)");
+    const insertEntity = DB.sqlite.prepare(
+      "INSERT INTO entity (tree_id, id, kind, rev, data, deleted, created_seq, seq, created_by) VALUES ('human', ?, ?, 1, ?, ?, ?, ?, ?)",
+    );
+    const insertRev = DB.sqlite.prepare(
+      "INSERT INTO revision (tree_id, entity_id, rev, seq, kind, data, deleted) VALUES ('human', ?, 1, ?, ?, ?, ?)",
+    );
+    for (let i = 1; i <= 520; i++) {
+      const msg = i === 2 ? 'Edit with "quotes"\nand \\backslash\\' : `Change ${i}`;
+      insertCs.run(i, msg, i * 1000);
+      // Leave seq 3 with zero revisions to verify empty-ops serialization.
+      if (i !== 3) {
+        const entityId = `p${i}`;
+        const kind = i === 4 ? 'parent' : 'person';
+        const data = i === 4
+          ? JSON.stringify({ parent: 'p1', child: 'p2', type: 'birth' })
+          : JSON.stringify({ given: `Person ${i}`, surname: 'Kato', notes: `Note #${i} with "quotes" & unicode — 日本語` });
+        const deleted = i === 5 ? 1 : 0;
+        const createdBy = i === 6 ? null : 'alice';
+        insertEntity.run(entityId, kind, data, deleted, i, i, createdBy);
+        insertRev.run(entityId, i, kind, data, deleted);
+      }
+    }
+    DB.sqlite.prepare("UPDATE tree SET seq = 520 WHERE id = 'human'").run();
+    DB.sqlite.exec('COMMIT');
+
+    const expectedPage1 = await S.changesets(DB, 'human', 0, 500);
+    const expectedPage2 = await S.changesets(DB, 'human', 500, 500);
+
+    // 1. Cold full-page miss: 3 D1 queries (sharedTree + changeset + revision), populates caches.default via waitUntil.
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+    DB.resetQueries();
+    const miss = await request('/tree/log?after=0', { ctx });
+    assert.equal(miss.status, 200);
+    assert.equal(miss.headers.get('content-type'), 'application/json');
+    assert.equal(miss.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(miss.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(DB.queries, 3);
+    assert.equal(pending.length, 1);
+    await Promise.all(pending);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+
+    const expectedKey = 'https://tree.test/__cache/log/human/0/500';
+    assert.ok(cache.store.has(expectedKey));
+    assert.equal(cache.store.get(expectedKey).headers.get('cache-control'), 'public, max-age=31536000, immutable');
+
+    const missBody = await miss.json();
+    assert.equal(missBody.more, true);
+    assert.deepEqual(missBody.changesets, expectedPage1);
+
+    // 2. Warm edge cache hit (second visitor): 1 D1 query (sharedTree only), identical JSON and headers.
+    DB.resetQueries();
+    const hit = await request('/tree/log?after=0', { ctx });
+    assert.equal(hit.status, 200);
+    assert.equal(hit.headers.get('content-type'), 'application/json');
+    assert.equal(hit.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(hit.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(DB.queries, 1);
+    assert.equal(cache.stats.hits, 1);
+    assert.equal(cache.stats.puts, 1);
+    assert.deepEqual(await hit.json(), missBody);
+
+    // 3. Partial page (cursor + PAGE > tree.seq): skips cache.match and never writes to caches.default, returns no-store.
+    pending.length = 0;
+    DB.resetQueries();
+    const partial = await request('/tree/log?after=500', { ctx });
+    assert.equal(partial.status, 200);
+    assert.equal(partial.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(partial.headers.get('cache-control'), 'no-store');
+    assert.equal(DB.queries, 3);
+    assert.equal(pending.length, 0);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    const partialBody = await partial.json();
+    assert.equal(partialBody.more, false);
+    assert.deepEqual(partialBody.changesets, expectedPage2);
+
+    // 4. Empty short-circuit (cursor >= tree.seq): 1 D1 query, no-store, no cache interaction.
+    DB.resetQueries();
+    const empty = await request('/tree/log?after=520', { ctx });
+    assert.equal(empty.status, 200);
+    assert.equal(empty.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(empty.headers.get('cache-control'), 'no-store');
+    assert.equal(DB.queries, 1);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    assert.deepEqual(await empty.json(), { changesets: [], more: false });
+
+    // 5. GET /api/tree/changes raw output matches S.changesets, keeps no-store, and never touches caches.default.
+    const changesRes = await request('/tree/changes?since=0&comment_since=0', { ctx });
+    assert.equal(changesRes.status, 200);
+    assert.equal(changesRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(changesRes.headers.get('cache-control'), 'no-store');
+    assert.equal(cache.stats.hits, 1);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    const changesBody = await changesRes.json();
+    assert.deepEqual(changesBody.changesets, expectedPage1);
+    assert.equal(changesBody.next, 500);
+    assert.equal(changesBody.next_comment, 0);
+    assert.equal(changesBody.more, true);
+
+    // 6. Sparse seq gap where cursor + PAGE <= tree.seq but fewer than PAGE rows exist: never cached, returns no-store.
+    DB.sqlite.prepare("UPDATE tree SET seq = 1500 WHERE id = 'human'").run();
+    pending.length = 0;
+    const sparse = await request('/tree/log?after=500', { ctx });
+    assert.equal(sparse.status, 200);
+    assert.equal(sparse.headers.get('cache-control'), 'no-store');
+    assert.equal(pending.length, 0);
+    assert.equal(cache.stats.puts, 1);
+    assert.equal(cache.store.has('https://tree.test/__cache/log/human/500/500'), false);
+    assert.deepEqual(await sparse.json(), { changesets: expectedPage2, more: false });
+  });
+});
+
 test('undoing a deletion and restoring a replay frame succeed after loading a live-only snapshot', async () => {
   const { request } = await setup();
   // Step 1: add a, b, and parent link a -> b.
