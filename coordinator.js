@@ -10,7 +10,7 @@ const json = (data, status = 200) =>
 // Fast synchronous 128-bit fingerprint of serialized entity data so no-op detection
 // matches JSON.stringify equality without retaining large person notes in memory.
 function hashData(data) {
-  const s = JSON.stringify(data);
+  const s = typeof data === 'string' ? data : JSON.stringify(data);
   let h1 = 0x811c9dc5, h2 = 0x9e3779b9, h3 = 0x85ebca6b, h4 = 0xc2b2ae35;
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
@@ -155,7 +155,7 @@ export class ValidationIndex {
 
   // Validates ops without mutating this index. Returns { revs, deletedPersonIds }.
   // For deleted live persons, rev.data is left null for the coordinator to populate
-  // via a single-row D1 lookup before persisting.
+  // via a batched D1 lookup before persisting.
   prepare(ops, userId) {
     if (!userId) throw new Forbidden('Sign in to edit');
     if (!Array.isArray(ops) || ops.length === 0) throw new Invalid('ops must be a non-empty list');
@@ -349,13 +349,14 @@ export class ValidationIndex {
       if (prev && !prev.deleted && prev.kind !== 'person') {
         this.#unindexLiveEdge(prev);
       }
+      const meta = typeof r.data === 'string' ? (prev || JSON.parse(r.data)) : r.data;
       const next = compactEntry(
         r.entity_id,
         r.kind,
         r.rev,
         r.deleted,
         prev?.created_by || r.created_by,
-        r.data,
+        meta,
         hashData(r.data),
       );
       this.entities.set(next.id, next);
@@ -413,13 +414,14 @@ export class TreeCoordinator {
 
         if (deletedPersonIds.length > 0) {
           const revById = new Map(revs.map((r) => [r.entity_id, r]));
+          const rawById = await S.entityDataMany(this.env.DB, treeId, deletedPersonIds);
           for (const id of deletedPersonIds) {
-            const data = await S.entityData(this.env.DB, treeId, id);
-            if (!data) {
+            const raw = rawById.get(id);
+            if (!raw) {
               this.#index = null;
               throw new Conflict(`${id} was changed by someone else. Reload and try again.`);
             }
-            revById.get(id).data = data;
+            revById.get(id).data = raw;
           }
         }
 
@@ -447,6 +449,9 @@ export class TreeCoordinator {
               this.#index = null;
             }
           }
+          const responseOps = deletedPersonIds.length > 0
+            ? revs.map((r) => (typeof r.data === 'string' ? { ...r, data: JSON.parse(r.data) } : r))
+            : revs;
           return {
             changeset: {
               seq: newSeq,
@@ -454,7 +459,7 @@ export class TreeCoordinator {
               user_name: user.name,
               message,
               created_at: now,
-              ops: revs,
+              ops: responseOps,
             },
           };
         }
