@@ -817,10 +817,10 @@ test('GET /api/tree/comments caches threads by comment_seq and invalidates on co
     const personMiss = await request('/tree/comments?target=a', { ctx });
     assert.equal(personMiss.status, 200);
     const personEtag = personMiss.headers.get('etag');
-    assert.equal(personEtag, '"human:2:comments:a"');
+    assert.equal(personEtag, '"human:2:comments:target:a"');
     assert.equal(DB.queries, 2);
     await Promise.all(pending);
-    assert.ok(cache.store.has('https://tree.test/__cache/comments/human/2/a'));
+    assert.ok(cache.store.has('https://tree.test/__cache/comments/human/2/target/a'));
 
     DB.resetQueries();
     const personHit = await request('/tree/comments?target=a', { ctx });
@@ -855,6 +855,68 @@ test('GET /api/tree/comments caches threads by comment_seq and invalidates on co
     assert.equal(afterRename.headers.get('etag'), '"human:4:comments:chat"');
     await Promise.all(pending);
     assert.equal((await afterRename.json()).comments[0].user_name, 'Alice Renamed');
+  });
+});
+
+test('GET /api/tree/comments?target=chat does not collide with or poison family chat cache or ETag', async () => {
+  await withMockCaches(async (cache) => {
+    const { request } = await setup();
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+
+    // 1. Seed a real family chat comment (target_id = NULL).
+    assert.equal((await request('/tree/comments', {
+      user: 'alice', method: 'POST', body: { body: 'real-chat-marker' },
+    })).status, 201);
+
+    // 2. Unauthenticated request with colliding target=chat must not poison family chat.
+    const unauthPoison = await request('/tree/comments?target=chat', { ctx });
+    assert.equal(unauthPoison.status, 200);
+    await Promise.all(pending);
+    pending.length = 0;
+    const unauthPoisonEtag = unauthPoison.headers.get('etag');
+    assert.equal(unauthPoisonEtag, '"human:1:comments:target:chat"');
+    assert.ok(cache.store.has('https://tree.test/__cache/comments/human/1/target/chat'));
+    assert.deepEqual((await unauthPoison.json()).comments, []);
+
+    const victim1 = await request('/tree/comments', { ctx });
+    assert.equal(victim1.status, 200);
+    await Promise.all(pending);
+    pending.length = 0;
+    const victim1Etag = victim1.headers.get('etag');
+    assert.equal(victim1Etag, '"human:1:comments:chat"');
+    assert.notEqual(victim1Etag, unauthPoisonEtag);
+    assert.ok(cache.store.has('https://tree.test/__cache/comments/human/1/chat'));
+    const victim1Body = await victim1.json();
+    assert.deepEqual(victim1Body.comments.map((c) => c.body), ['real-chat-marker']);
+
+    // Passing target=chat ETag in If-None-Match to family chat must not return 304.
+    const crossEtagCheck = await request('/tree/comments', { headers: { 'if-none-match': unauthPoisonEtag }, ctx });
+    assert.equal(crossEtagCheck.status, 200);
+
+    // 3. Authenticated spoof attempt with target="chat" must remain isolated from family chat.
+    assert.equal((await request('/tree/comments', {
+      user: 'bob', method: 'POST', body: { target: 'chat', body: 'poisoned-chat-marker' },
+    })).status, 201);
+
+    const authPoison = await request('/tree/comments?target=chat', { ctx });
+    assert.equal(authPoison.status, 200);
+    await Promise.all(pending);
+    pending.length = 0;
+    const authPoisonEtag = authPoison.headers.get('etag');
+    assert.equal(authPoisonEtag, '"human:2:comments:target:chat"');
+    assert.deepEqual((await authPoison.json()).comments.map((c) => c.body), ['poisoned-chat-marker']);
+
+    const victim2 = await request('/tree/comments', { ctx });
+    assert.equal(victim2.status, 200);
+    await Promise.all(pending);
+    pending.length = 0;
+    const victim2Etag = victim2.headers.get('etag');
+    assert.equal(victim2Etag, '"human:2:comments:chat"');
+    assert.notEqual(victim2Etag, authPoisonEtag);
+    const victim2Bodies = (await victim2.json()).comments.map((c) => c.body);
+    assert.deepEqual(victim2Bodies, ['real-chat-marker']);
+    assert.equal(victim2Bodies.includes('poisoned-chat-marker'), false);
   });
 });
 

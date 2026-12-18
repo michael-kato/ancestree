@@ -371,10 +371,15 @@ async function listComments(c) {
   if (target) id(target, 'target');
   const tree = c.tree;
   const commentSeq = tree.comment_seq ?? 0;
-  const threadKey = target || 'chat';
+  const etag = target
+    ? `"${tree.id}:${commentSeq}:comments:target:${target}"`
+    : `"${tree.id}:${commentSeq}:comments:chat"`;
+  const cachePath = target
+    ? `/__cache/comments/${encodeURIComponent(tree.id)}/${commentSeq}/target/${encodeURIComponent(target)}`
+    : `/__cache/comments/${encodeURIComponent(tree.id)}/${commentSeq}/chat`;
   return cachedJson(c, {
-    etag: `"${tree.id}:${commentSeq}:comments:${threadKey}"`,
-    cachePath: `/__cache/comments/${encodeURIComponent(tree.id)}/${commentSeq}/${encodeURIComponent(threadKey)}`,
+    etag,
+    cachePath,
     buildBody: async () => JSON.stringify({ comments: await S.comments(c.env.DB, tree.id, target) }),
   });
 }
