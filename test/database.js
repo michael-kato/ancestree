@@ -8,28 +8,36 @@ export function database({ legacy = false } = {}) {
   for (const file of migrations.filter((name) => !legacy || name < '0003')) {
     sqlite.exec(readFileSync(new URL(`../migrations/${file}`, import.meta.url), 'utf8'));
   }
+  let batchQueue = Promise.resolve();
   const db = {
     sqlite,
     prepare(sql) {
       return {
         values: [],
         bind(...values) { this.values = values; return this; },
+        _allSync() { return { results: sqlite.prepare(sql).all(...this.values) }; },
         async first() { return sqlite.prepare(sql).get(...this.values) || null; },
-        async all() { return { results: sqlite.prepare(sql).all(...this.values) }; },
+        async all() { return this._allSync(); },
         async run() { return sqlite.prepare(sql).run(...this.values); },
       };
     },
-    async batch(statements) {
-      sqlite.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.all());
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (error) {
-        sqlite.exec('ROLLBACK');
-        throw error;
-      }
+    batch(statements) {
+      const run = batchQueue.then(async () => {
+        sqlite.exec('BEGIN');
+        try {
+          const results = [];
+          for (const statement of statements) {
+            results.push(typeof statement._allSync === 'function' ? statement._allSync() : await statement.all());
+          }
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (error) {
+          sqlite.exec('ROLLBACK');
+          throw error;
+        }
+      });
+      batchQueue = run.then(() => {}, () => {});
+      return run;
     },
   };
   return db;

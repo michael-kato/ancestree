@@ -3,10 +3,18 @@
   "private": true,
   "type": "module",
   "devDependencies": {
+    "d3-drag": "3.0.1",
+    "d3-ease": "3.0.2",
     "d3-force": "^3.0.0",
+    "d3-hierarchy": "3.1.3",
+    "d3-selection": "3.0.1",
+    "d3-transition": "3.0.2",
+    "d3-zoom": "3.0.1",
+    "esbuild": "0.28.2",
     "wrangler": "^4.151.3"
   },
   "scripts": {
+    "build:vendor-d3": "node scripts/build-vendor-d3.mjs",
     "test": "node --test --test-isolation=none test/*.test.js",
     "coverage": "mkdir -p coverage && node --test --test-isolation=none --experimental-test-coverage --test-coverage-exclude=\"test/**\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.test.js",
     "benchmark": "node test/relationship-benchmark.js"

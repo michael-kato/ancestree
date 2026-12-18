@@ -92,11 +92,17 @@ function visibleCrossing(a,b,nodes,siblings,point,nodeIndex) {
 export function pathCrossing(a,b,nodes,includeSiblingCrossings,nodeIndex=null){
  const siblings=a.family===b.family;
  if(siblings&&(!includeSiblingCrossings||!a.junction||!b.junction))return null;
- if(!intersects(a.bounds,b.bounds))return null;
- for(const p of a.segments){
-  if(!intersects(p.bounds,b.bounds))continue;
-  for(const q of b.segments){
-   if(!intersects(p.bounds,q.bounds))continue;
+ const ab=a.bounds,bb=b.bounds;
+ if(ab[0]>bb[2]+1e-8||ab[2]<bb[0]-1e-8||ab[1]>bb[3]+1e-8||ab[3]<bb[1]-1e-8)return null;
+ const bMinX=bb[0]-1e-8,bMinY=bb[1]-1e-8,bMaxX=bb[2]+1e-8,bMaxY=bb[3]+1e-8;
+ const aSegs=a.segments,bSegs=b.segments,aLen=aSegs.length,bLen=bSegs.length;
+ for(let i=0;i<aLen;i++){
+  const p=aSegs[i],pb=p.bounds;
+  if(pb[0]>bMaxX||pb[2]<bMinX||pb[1]>bMaxY||pb[3]<bMinY)continue;
+  const pMinX=pb[0]-1e-8,pMinY=pb[1]-1e-8,pMaxX=pb[2]+1e-8,pMaxY=pb[3]+1e-8;
+  for(let j=0;j<bLen;j++){
+   const q=bSegs[j],qb=q.bounds;
+   if(qb[0]>pMaxX||qb[2]<pMinX||qb[1]>pMaxY||qb[3]<pMinY)continue;
    const point=intersection(p.start,p.end,q.start,q.end,siblings);
    if(visibleCrossing(a,b,nodes,siblings,point,nodeIndex))return point;
   }

@@ -512,3 +512,214 @@ test('legacy live rows with NULL data_hash fall back to JSON.parse hashing and b
   assert.ok(updated.data_hash, 'subsequent write must persist data_hash');
   assert.equal(updated.data, null, 'hydrated row should omit data once data_hash is persisted');
 });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+test('comment mutations bypass TreeCoordinator and never block or wait on tree commits', async () => {
+  const base = database();
+  let commitPause = null;
+  let commitPaused = null;
+  let commentPause = null;
+  let pausedComments = 0;
+  let commentPausedReady = null;
+  let commentPausedTarget = 0;
+
+  const db = {
+    sqlite: base.sqlite,
+    prepare(sql) {
+      const stmt = base.prepare(sql);
+      if (/SELECT\s+.*FROM\s+entity\s+WHERE\s+tree_id\s*=\s*\?$/i.test(sql.trim())) {
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = async () => {
+          if (commitPause) {
+            commitPaused?.resolve();
+            await commitPause.promise;
+          }
+          return origAll();
+        };
+      }
+      return {
+        _raw: stmt,
+        _sql: sql,
+        bind(...values) { stmt.bind(...values); return this; },
+        first() { return stmt.first(); },
+        all() { return stmt.all(); },
+        run() { return stmt.run(); },
+      };
+    },
+    async batch(statements) {
+      const isCommentBatch = statements.some((s) => /\bcomment\b/i.test(s._sql || ''));
+      if (isCommentBatch && commentPause) {
+        pausedComments++;
+        if (pausedComments >= commentPausedTarget) commentPausedReady?.resolve();
+        await commentPause.promise;
+      }
+      return base.batch(statements.map((s) => s._raw || s));
+    },
+  };
+
+  const { env, request, coordinator } = await setupWithDO({ db });
+  let doGetCalls = 0;
+  const origGet = env.TREE_COORDINATOR.get.bind(env.TREE_COORDINATOR);
+  env.TREE_COORDINATOR.get = (id) => {
+    doGetCalls++;
+    return origGet(id);
+  };
+
+  // 1. TreeCoordinator no longer exposes /comments routes.
+  const coord = origGet('human');
+  for (const method of ['POST', 'PATCH', 'DELETE']) {
+    const r = await coord.fetch(new Request('https://tree-coordinator/comments', {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    }));
+    assert.equal(r.status, 404, `TreeCoordinator ${method} /comments should return 404`);
+  }
+
+  // 2. While a cold-start commit is paused inside TreeCoordinator, POST/PATCH/DELETE comments all complete without waiting.
+  commitPause = deferred();
+  commitPaused = deferred();
+  const coldCommitPromise = request('/tree/changesets', {
+    user: 'alice',
+    method: 'POST',
+    body: { ops: [{ id: 'p1', kind: 'person', base_rev: 0, data: { given: 'Ada' } }] },
+  });
+  await commitPaused.promise;
+
+  doGetCalls = 0;
+  const created = await request('/tree/comments', { user: 'bob', method: 'POST', body: { body: 'First' } });
+  assert.equal(created.status, 201);
+  const { comment } = await created.json();
+  assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'bob', method: 'PATCH', body: { body: 'Edited' } })).status, 200);
+  assert.equal((await request(`/tree/comments/${comment.id}`, { user: 'bob', method: 'DELETE' })).status, 200);
+  assert.equal(doGetCalls, 0, 'comment routes must not call TREE_COORDINATOR');
+
+  commitPause.resolve();
+  commitPause = null;
+  assert.equal((await coldCommitPromise).status, 201);
+
+  // 3. While a burst of concurrent comments is paused in flight, a warm commit completes without waiting.
+  commentPause = deferred();
+  commentPausedReady = deferred();
+  pausedComments = 0;
+  commentPausedTarget = 5;
+  const burstPromises = Array.from({ length: 5 }, (_, i) =>
+    request('/tree/comments', {
+      user: i % 2 === 0 ? 'alice' : 'bob',
+      method: 'POST',
+      body: { body: `Burst ${i}` },
+    }),
+  );
+  await commentPausedReady.promise;
+
+  let warmCommitDone = false;
+  const warmCommit = await request('/tree/changesets', {
+    user: 'alice',
+    method: 'POST',
+    body: { ops: [{ id: 'p1', base_rev: 1, data: { given: 'Ada Updated' } }] },
+  });
+  warmCommitDone = true;
+  assert.equal(warmCommit.status, 201);
+  assert.equal(warmCommitDone, true);
+
+  commentPause.resolve();
+  commentPause = null;
+  const burstResponses = await Promise.all(burstPromises);
+  for (const r of burstResponses) assert.equal(r.status, 201);
+
+  const tree = await S.sharedTree(base);
+  assert.equal(tree.seq, 2);
+  assert.equal(tree.comment_seq, 8); // 3 (post/patch/delete) + 5 (burst)
+  assert.equal(coordinator().index.seq, 2);
+});
+
+test('concurrency: parallel tree commits and parallel comment add/edit/delete mutations have zero 503 retries and exact seqs', async () => {
+  const { db, request } = await setupWithDO();
+
+  const seedOps = Array.from({ length: 20 }, (_, i) => ({
+    id: `p${i}`,
+    kind: 'person',
+    base_rev: 0,
+    data: { given: `Person ${i}` },
+  }));
+  assert.equal((await request('/tree/changesets', { user: 'alice', method: 'POST', body: { ops: seedOps } })).status, 201);
+
+  const editableIds = [];
+  const deletableIds = [];
+  for (let i = 0; i < 5; i++) {
+    const r1 = await request('/tree/comments', { user: 'alice', method: 'POST', body: { body: `Edit me ${i}` } });
+    assert.equal(r1.status, 201);
+    editableIds.push((await r1.json()).comment.id);
+
+    const r2 = await request('/tree/comments', { user: 'bob', method: 'POST', body: { body: `Delete me ${i}` } });
+    assert.equal(r2.status, 201);
+    deletableIds.push((await r2.json()).comment.id);
+  }
+
+  const commitPromises = Array.from({ length: 20 }, (_, i) =>
+    request('/tree/changesets', {
+      user: i % 2 === 0 ? 'alice' : 'bob',
+      method: 'POST',
+      body: { ops: [{ id: `p${i}`, base_rev: 1, data: { given: `Edited ${i}` } }] },
+    }),
+  );
+  const addPromises = Array.from({ length: 10 }, (_, i) =>
+    request('/tree/comments', {
+      user: i % 2 === 0 ? 'alice' : 'bob',
+      method: 'POST',
+      body: { body: `New ${i}` },
+    }),
+  );
+  const editPromises = editableIds.map((id, i) =>
+    request(`/tree/comments/${id}`, {
+      user: 'alice',
+      method: 'PATCH',
+      body: { body: `Edited body ${i}` },
+    }),
+  );
+  const deletePromises = deletableIds.map((id) =>
+    request(`/tree/comments/${id}`, {
+      user: 'bob',
+      method: 'DELETE',
+    }),
+  );
+
+  const [commitRes, addRes, editRes, deleteRes] = await Promise.all([
+    Promise.all(commitPromises),
+    Promise.all(addPromises),
+    Promise.all(editPromises),
+    Promise.all(deletePromises),
+  ]);
+
+  for (const r of commitRes) assert.equal(r.status, 201, await r.clone().text());
+  for (const r of addRes) assert.equal(r.status, 201, await r.clone().text());
+  for (const r of editRes) assert.equal(r.status, 200, await r.clone().text());
+  for (const r of deleteRes) assert.equal(r.status, 200, await r.clone().text());
+
+  // Final seq: 1 (seed) + 20 (edits) = 21; final comment_seq: 10 (seed) + 10 (adds) + 5 (edits) + 5 (deletes) = 30.
+  const tree = await S.sharedTree(db);
+  assert.equal(tree.seq, 21);
+  assert.equal(tree.comment_seq, 30);
+
+  const allComments = await S.commentsSince(db, 'human', 0, 100);
+  assert.equal(allComments.length, 20);
+  const seqs = allComments.map((c) => c.seq);
+  assert.equal(new Set(seqs).size, 20, 'every comment row must have a unique seq');
+  for (let i = 1; i < seqs.length; i++) {
+    assert.ok(seqs[i] > seqs[i - 1], 'commentsSince must be strictly monotonic');
+  }
+  assert.equal(seqs[seqs.length - 1], 30);
+
+  const byId = new Map(allComments.map((c) => [c.id, c]));
+  for (let i = 0; i < 5; i++) {
+    assert.equal(byId.get(editableIds[i]).body, `Edited body ${i}`);
+    assert.ok(byId.get(editableIds[i]).edited_at > 0);
+    assert.ok(byId.get(deletableIds[i]).deleted_at > 0);
+    assert.equal(byId.get(deletableIds[i]).body, '');
+  }
+});

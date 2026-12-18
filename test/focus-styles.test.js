@@ -71,3 +71,55 @@ test('zoom controls, form inputs, and active side panel tab meet focus and contr
   const paperHex = readToken(treeHtml, '--paper');
   assert.ok(contrastRatio(activeTabHex, paperHex) >= 3, `active tab underline (${activeTabHex}) must have >= 3:1 contrast against --paper (${paperHex})`);
 });
+
+function resolveToken(css, name, seen = new Set()) {
+  if (seen.has(name)) return null;
+  seen.add(name);
+  const raw = readToken(css, name);
+  if (!raw) return null;
+  const varMatch = raw.match(/^var\((--[a-z0-9-]+)\)$/i);
+  return varMatch ? resolveToken(css, varMatch[1], seen) : raw;
+}
+
+test('shared active-state tokens and workspace controls meet WCAG 2.2 SC 1.4.11 and 1.4.3 contrast', () => {
+  assert.equal(readToken(treeHtml, '--active-surface'), 'var(--paper-2)');
+  assert.equal(readToken(treeHtml, '--active-border'), 'var(--sun)');
+  assert.equal(readToken(treeHtml, '--active-accent'), 'var(--sun)');
+  assert.equal(readToken(treeHtml, '--active-ink'), 'var(--ink)');
+
+  const paper = resolveToken(treeHtml, '--paper');
+  const activeSurface = resolveToken(treeHtml, '--active-surface');
+  const activeBorder = resolveToken(treeHtml, '--active-border');
+  const activeAccent = resolveToken(treeHtml, '--active-accent');
+  const activeInk = resolveToken(treeHtml, '--active-ink');
+  const prussian = resolveToken(treeHtml, '--prussian');
+  const print = resolveToken(treeHtml, '--print');
+
+  assert.ok(contrastRatio(activeBorder, paper) >= 3, 'active border must have >= 3:1 contrast against --paper');
+  assert.ok(contrastRatio(activeBorder, activeSurface) >= 3, 'active border must have >= 3:1 contrast against --active-surface');
+  assert.ok(contrastRatio(activeAccent, paper) >= 3, 'active accent must have >= 3:1 contrast against --paper');
+  assert.ok(contrastRatio(activeInk, activeSurface) >= 4.5, 'active ink must have >= 4.5:1 text contrast against --active-surface');
+  assert.ok(contrastRatio(prussian, print) >= 4.5, '--prussian on --print must preserve >= 4.5:1 contrast');
+
+  const modesBtnRule = treeHtml.match(/\.modes button\s*\{([^}]+)\}/)?.[1] || '';
+  assert.match(modesBtnRule, /border:\s*1\.5px\s+solid\s+transparent/i, '.modes button must reserve transparent border to avoid layout shift');
+  assert.doesNotMatch(modesBtnRule, /box-shadow:/i, '.modes button must not override focus-visible box-shadow');
+
+  const modesActiveRule = treeHtml.match(/\.modes button\[aria-pressed="true"\]\s*\{([^}]+)\}/)?.[1] || '';
+  assert.match(modesActiveRule, /background:\s*var\(--active-surface\)/i);
+  assert.match(modesActiveRule, /border-color:\s*var\(--active-border\)/i);
+  assert.match(modesActiveRule, /color:\s*var\(--active-ink\)/i);
+  assert.doesNotMatch(modesActiveRule, /box-shadow:/i, 'active .modes button must not override focus-visible box-shadow');
+
+  const checkInputRule = treeHtml.match(/\.check input\s*\{([^}]+)\}/)?.[1] || '';
+  assert.match(checkInputRule, /accent-color:\s*var\(--active-accent\)/i);
+  assert.doesNotMatch(checkInputRule, /box-shadow:/i, '.check input must not override focus-visible box-shadow');
+
+  const suggestLiRule = treeHtml.match(/\.suggest li\s*\{([^}]+)\}/)?.[1] || '';
+  assert.match(suggestLiRule, /border-left:\s*3px\s+solid\s+transparent/i, '.suggest li must reserve transparent left border to avoid layout shift');
+
+  const suggestActiveRule = treeHtml.match(/\.suggest li:hover,\s*\.suggest li\[aria-selected="true"\]\s*\{([^}]+)\}/)?.[1] || '';
+  assert.match(suggestActiveRule, /background:\s*var\(--active-surface\)/i);
+  assert.match(suggestActiveRule, /border-left-color:\s*var\(--active-border\)/i);
+  assert.match(suggestActiveRule, /color:\s*var\(--active-ink\)/i);
+});
