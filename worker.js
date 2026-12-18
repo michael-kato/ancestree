@@ -179,9 +179,10 @@ async function renameMe(c) {
 }
 
 function etagMatches(header, etag) {
-  if (!header) return false;
+  if (!header || !etag) return false;
   if (header.trim() === '*') return true;
-  return header.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag);
+  const normalized = etag.replace(/^W\//, '');
+  return header.split(',').some((tag) => tag.trim().replace(/^W\//, '') === normalized);
 }
 
 function serializeEntityRaw(row) {
@@ -376,19 +377,49 @@ async function uploadMedia(c) {
 }
 
 async function getMedia(c) {
-  const obj = await S.getMedia(c.env.DB, c.env.MEDIA, c.tree.id, id(c.params.id, 'id'));
+  const mediaId = id(c.params.id, 'id');
+  const ifNoneMatch = c.req.headers.get('if-none-match');
+  const cache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+  const cacheKey = cache
+    ? new Request(`${c.url.origin}/__cache/media/${encodeURIComponent(c.tree.id)}/${encodeURIComponent(mediaId)}`)
+    : null;
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const cachedEtag = cached.headers.get('etag');
+      if (cachedEtag && etagMatches(ifNoneMatch, cachedEtag)) {
+        cached.body?.cancel?.().catch(() => {});
+        return new Response(null, { status: 304, headers: cached.headers });
+      }
+      return cached;
+    }
+  }
+
+  const obj = await S.getMedia(c.env.DB, c.env.MEDIA, c.tree.id, mediaId);
   if (!obj) throw new HttpError(404, 'File not found');
   const contentType = obj.httpMetadata?.contentType || 'application/octet-stream';
   const headers = {
     'content-type': contentType,
-    'cache-control': 'private, max-age=31536000, immutable',
+    'cache-control': 'public, max-age=31536000, immutable',
     'x-content-type-options': 'nosniff',
     'content-security-policy': 'sandbox',
-    etag: obj.httpEtag,
   };
+  if (obj.httpEtag) headers.etag = obj.httpEtag;
   const mime = contentType.split(';')[0].trim().toLowerCase();
   if (!MEDIA_TYPES.includes(mime)) headers['content-disposition'] = 'attachment';
-  return new Response(obj.body, { headers });
+
+  const response = new Response(obj.body, { status: 200, headers });
+  const isNotModified = Boolean(obj.httpEtag && etagMatches(ifNoneMatch, obj.httpEtag));
+  if (cache) {
+    const put = cache.put(cacheKey, isNotModified ? response : response.clone());
+    if (c.ctx?.waitUntil) c.ctx.waitUntil(put);
+    else await put;
+  }
+  if (isNotModified) {
+    if (!cache) response.body?.cancel?.().catch(() => {});
+    return new Response(null, { status: 304, headers });
+  }
+  return response;
 }
 
 // Town, State, Country suggestions for birthplaces, from Photon (OpenStreetMap). Proxied so
