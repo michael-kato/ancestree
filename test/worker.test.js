@@ -871,6 +871,255 @@ test('getMedia forces attachment disposition for legacy non-image objects', asyn
   }
 });
 
+function countingMedia() {
+  const objects = new Map();
+  let gets = 0;
+  return {
+    get gets() { return gets; },
+    resetGets() { gets = 0; },
+    objects,
+    async put(key, body, options = {}) {
+      const httpEtag = 'httpEtag' in options ? options.httpEtag : `"${key}"`;
+      objects.set(key, { body: new Uint8Array(body), httpMetadata: options.httpMetadata || {}, httpEtag });
+    },
+    async get(key) {
+      gets++;
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return { ...entry, body: entry.body instanceof ReadableStream ? entry.body : new Uint8Array(entry.body) };
+    },
+  };
+}
+
+test('GET /api/tree/media/:id caches public immutable responses at the edge and returns 304 on ETag match', async () => {
+  await withMockCaches(async (cache) => {
+    const media = countingMedia();
+    const { DB, request } = await setup({ media });
+    const [contentType, rawBody] = VALID_IMAGES[1]; // image/png
+    const upload = await request('/tree/media', { user: 'alice', method: 'POST', contentType, rawBody });
+    assert.equal(upload.status, 201);
+    const { media: uploaded } = await upload.json();
+
+    // 1. Cold miss: 1 D1 query, 1 R2 read, populates caches.default via waitUntil.
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+    DB.resetQueries();
+    media.resetGets();
+    const miss = await request(`/tree/media/${uploaded.id}`, { ctx });
+    assert.equal(miss.status, 200);
+    assert.equal(miss.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(miss.headers.get('content-type'), contentType);
+    assert.equal(miss.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(miss.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(miss.headers.get('content-disposition'), null);
+    const etag = miss.headers.get('etag');
+    assert.ok(etag, 'expected ETag header on media response');
+    assert.deepEqual(new Uint8Array(await miss.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 1);
+    assert.equal(media.gets, 1);
+    assert.equal(pending.length, 1);
+    await Promise.all(pending);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    assert.ok(cache.store.has(`https://tree.test/__cache/media/human/${uploaded.id}`));
+
+    // 2. Warm hit: 0 D1 queries, 0 R2 reads, preserves body and headers.
+    DB.resetQueries();
+    media.resetGets();
+    const hit = await request(`/tree/media/${uploaded.id}`, { ctx });
+    assert.equal(hit.status, 200);
+    assert.equal(hit.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(hit.headers.get('etag'), etag);
+    assert.equal(hit.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(hit.headers.get('content-security-policy'), 'sandbox');
+    assert.deepEqual(new Uint8Array(await hit.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+    assert.equal(cache.stats.hits, 1);
+
+    // 3. Matching If-None-Match (strong, weak, and *) on warm hit: 304 with 0 bytes, 0 D1, 0 R2.
+    for (const inm of [etag, `W/${etag}`, `"other", W/${etag}`, '*']) {
+      DB.resetQueries();
+      media.resetGets();
+      const notModified = await request(`/tree/media/${uploaded.id}`, { headers: { 'if-none-match': inm }, ctx });
+      assert.equal(notModified.status, 304, `expected 304 for If-None-Match: ${inm}`);
+      assert.equal(notModified.headers.get('etag'), etag);
+      assert.equal(notModified.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+      assert.equal(notModified.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(notModified.headers.get('content-security-policy'), 'sandbox');
+      assert.equal((await notModified.arrayBuffer()).byteLength, 0);
+      assert.equal(DB.queries, 0);
+      assert.equal(media.gets, 0);
+    }
+
+    // 4. Non-matching If-None-Match on warm hit returns 200 from cache.
+    DB.resetQueries();
+    media.resetGets();
+    const mismatch = await request(`/tree/media/${uploaded.id}`, { headers: { 'if-none-match': '"different"' }, ctx });
+    assert.equal(mismatch.status, 200);
+    assert.deepEqual(new Uint8Array(await mismatch.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+
+    // 5. Legacy non-image object preserves attachment disposition on cold miss, warm hit, and 304,
+    //    and resolves pre-migration storage_key paths.
+    const legacyKey = 'trees/old-tree-42/media/legacy-doc';
+    await media.put(legacyKey, new TextEncoder().encode('%PDF-1.4'), { httpMetadata: { contentType: 'application/pdf' } });
+    DB.sqlite.prepare(
+      'INSERT INTO media (tree_id, id, entity_id, content_type, bytes, uploaded_by, created_at, storage_key) VALUES (?, ?, NULL, ?, ?, ?, 0, ?)',
+    ).run('human', 'legacy-doc', 'application/pdf', 8, 'alice', legacyKey);
+
+    DB.resetQueries();
+    media.resetGets();
+    const legacyMiss = await request('/tree/media/legacy-doc'); // no ctx -> awaits cache.put directly
+    assert.equal(legacyMiss.status, 200);
+    assert.equal(legacyMiss.headers.get('content-disposition'), 'attachment');
+    assert.equal(legacyMiss.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(DB.queries, 1);
+    assert.equal(media.gets, 1);
+    const legacyEtag = legacyMiss.headers.get('etag');
+
+    DB.resetQueries();
+    media.resetGets();
+    const legacyHit = await request('/tree/media/legacy-doc');
+    assert.equal(legacyHit.status, 200);
+    assert.equal(legacyHit.headers.get('content-disposition'), 'attachment');
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+
+    DB.resetQueries();
+    media.resetGets();
+    const legacy304 = await request('/tree/media/legacy-doc', { headers: { 'if-none-match': legacyEtag } });
+    assert.equal(legacy304.status, 304);
+    assert.equal(legacy304.headers.get('content-disposition'), 'attachment');
+    assert.equal((await legacy304.arrayBuffer()).byteLength, 0);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+  });
+});
+
+test('GET /api/tree/media/:id handles cold-miss 304 caching, stream cancellation, missing ETag, and uncached 400/404', async () => {
+  await withMockCaches(async (cache) => {
+    const media = countingMedia();
+    const { DB, request } = await setup({ media });
+    const [contentType, rawBody] = VALID_IMAGES[0]; // image/jpeg
+    const upload = await request('/tree/media', { user: 'alice', method: 'POST', contentType, rawBody });
+    const { media: uploaded } = await upload.json();
+    const expectedEtag = `"trees/human/media/${uploaded.id}"`;
+
+    // 1. Cold miss with matching If-None-Match returns 304 and populates edge cache with 200 response.
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+    DB.resetQueries();
+    media.resetGets();
+    const cold304 = await request(`/tree/media/${uploaded.id}`, {
+      headers: { 'if-none-match': expectedEtag },
+      ctx,
+    });
+    assert.equal(cold304.status, 304);
+    assert.equal(cold304.headers.get('etag'), expectedEtag);
+    assert.equal((await cold304.arrayBuffer()).byteLength, 0);
+    assert.equal(DB.queries, 1);
+    assert.equal(media.gets, 1);
+    await Promise.all(pending);
+    assert.equal(cache.stats.puts, 1);
+
+    // Subsequent warm request without If-None-Match receives full 200 from edge cache with 0 origin calls.
+    DB.resetQueries();
+    media.resetGets();
+    const warm200 = await request(`/tree/media/${uploaded.id}`, { ctx });
+    assert.equal(warm200.status, 200);
+    assert.deepEqual(new Uint8Array(await warm200.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+
+    // 2. Invalid IDs (400) and missing objects (404) are never cached.
+    const putsBefore = cache.stats.puts;
+    DB.resetQueries();
+    media.resetGets();
+    const badId = await request('/tree/media/invalid!id');
+    assert.equal(badId.status, 400);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+    assert.equal(cache.stats.puts, putsBefore);
+
+    const missing = await request('/tree/media/does-not-exist');
+    assert.equal(missing.status, 404);
+    assert.equal(cache.stats.puts, putsBefore);
+
+    // 3. Object without httpEtag does not emit etag or falsely match If-None-Match.
+    const noEtagKey = 'trees/human/media/no-etag-img';
+    await media.put(noEtagKey, rawBody, { httpMetadata: { contentType }, httpEtag: undefined });
+    DB.sqlite.prepare(
+      'INSERT INTO media (tree_id, id, entity_id, content_type, bytes, uploaded_by, created_at, storage_key) VALUES (?, ?, NULL, ?, ?, ?, 0, ?)',
+    ).run('human', 'no-etag-img', contentType, rawBody.byteLength, 'alice', noEtagKey);
+
+    const noEtagMiss = await request('/tree/media/no-etag-img', { headers: { 'if-none-match': '*' } });
+    assert.equal(noEtagMiss.status, 200);
+    assert.equal(noEtagMiss.headers.get('etag'), null);
+    assert.deepEqual(new Uint8Array(await noEtagMiss.arrayBuffer()), rawBody);
+
+    const noEtagWarm = await request('/tree/media/no-etag-img', { headers: { 'if-none-match': '*' } });
+    assert.equal(noEtagWarm.status, 200);
+    assert.equal(noEtagWarm.headers.get('etag'), null);
+  });
+
+  // 4. Without caches.default, cold-miss 304 cancels the unread ReadableStream body.
+  const media = countingMedia();
+  const { DB, request } = await setup({ media });
+  const { stream, stats } = countingStream(1024, 256);
+  const streamKey = 'trees/human/media/stream-304';
+  media.objects.set(streamKey, {
+    body: stream,
+    httpMetadata: { contentType: 'image/png' },
+    httpEtag: '"stream-etag"',
+  });
+  DB.sqlite.prepare(
+    'INSERT INTO media (tree_id, id, entity_id, content_type, bytes, uploaded_by, created_at, storage_key) VALUES (?, ?, NULL, ?, ?, ?, 0, ?)',
+  ).run('human', 'stream-304', 'image/png', 1024, 'alice', streamKey);
+
+  const res = await request('/tree/media/stream-304', { headers: { 'if-none-match': '"stream-etag"' } });
+  assert.equal(res.status, 304);
+  assert.equal((await res.arrayBuffer()).byteLength, 0);
+  assert.equal(stats().cancelled, true);
+});
+
+test('repeated cold-visitor portrait loads run 1 D1 query and 1 R2 read per portrait with edge caching', async () => {
+  await withMockCaches(async (cache) => {
+    const media = countingMedia();
+    const { DB, request } = await setup({ media });
+    const [contentType, rawBody] = VALID_IMAGES[1];
+    const portraitCount = 50;
+    const visitors = 5;
+    const ids = [];
+    for (let i = 0; i < portraitCount; i++) {
+      const upload = await request('/tree/media', { user: 'alice', method: 'POST', contentType, rawBody });
+      assert.equal(upload.status, 201);
+      ids.push((await upload.json()).media.id);
+    }
+
+    DB.resetQueries();
+    media.resetGets();
+    for (let v = 0; v < visitors; v++) {
+      const pending = [];
+      const ctx = { waitUntil: (p) => pending.push(p) };
+      for (const id of ids) {
+        const res = await request(`/tree/media/${id}`, { ctx });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+        await res.arrayBuffer();
+      }
+      await Promise.all(pending);
+    }
+
+    assert.equal(DB.queries, portraitCount);
+    assert.equal(media.gets, portraitCount);
+    assert.equal(cache.stats.misses, portraitCount);
+    assert.equal(cache.stats.puts, portraitCount);
+    assert.equal(cache.stats.hits, portraitCount * (visitors - 1));
+  });
+});
+
 function countingStream(totalBytes, chunkSize = 65536, { prefix = '', suffix = '', fill = 0x61 } = {}) {
   const pre = new TextEncoder().encode(prefix);
   const suf = new TextEncoder().encode(suffix);
