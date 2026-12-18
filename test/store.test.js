@@ -182,3 +182,89 @@ test('changesetsRaw keeps raw JSON revision data and preserves zero-revision cha
   }));
   assert.deepEqual(reparsed, parsed);
 });
+
+test('entityDataMany batches lookups in <=100-param chunks and returns raw JSON strings', async () => {
+  const base = database();
+  await register(base, 'alice');
+
+  const insert = base.sqlite.prepare(
+    'INSERT INTO entity (tree_id, id, kind, rev, data, deleted, created_seq, seq, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  const expectedRaw = new Map();
+  base.sqlite.exec('BEGIN');
+  for (let i = 0; i < 200; i++) {
+    const id = `p${i}`;
+    const raw = JSON.stringify(T.clean('person', { given: `Person ${i}`, notes: `Notes-${i}` }));
+    insert.run('human', id, 'person', 1, raw, 0, 1, 1, 'alice');
+    expectedRaw.set(id, raw);
+  }
+  base.sqlite.exec('COMMIT');
+
+  let batchCalls = 0;
+  let maxBindParams = 0;
+  let statementCounts = [];
+  const db = {
+    prepare(sql) {
+      const stmt = base.prepare(sql);
+      return {
+        bind(...values) {
+          maxBindParams = Math.max(maxBindParams, values.length);
+          stmt.bind(...values);
+          return this;
+        },
+        first: () => stmt.first(),
+        all: () => stmt.all(),
+        run: () => stmt.run(),
+      };
+    },
+    batch(stmts) {
+      batchCalls++;
+      statementCounts.push(stmts.length);
+      return base.batch(stmts);
+    },
+  };
+
+  for (const count of [0, 1, 99, 100, 200]) {
+    batchCalls = 0;
+    maxBindParams = 0;
+    statementCounts = [];
+    const ids = Array.from({ length: count }, (_, i) => `p${i}`);
+    const result = await S.entityDataMany(db, 'human', ids);
+    assert.equal(result.size, count);
+    for (const id of ids) {
+      assert.equal(typeof result.get(id), 'string');
+      assert.equal(result.get(id), expectedRaw.get(id));
+    }
+    if (count === 0) {
+      assert.equal(batchCalls, 0);
+    } else {
+      assert.equal(batchCalls, 1, `expected 1 db.batch call for ${count} IDs`);
+      assert.ok(maxBindParams <= 100, `expected <= 100 bind params, got ${maxBindParams}`);
+      assert.equal(statementCounts[0], Math.ceil(count / 99));
+    }
+  }
+
+  // Missing IDs are omitted cleanly while existing IDs are returned.
+  batchCalls = 0;
+  const partial = await S.entityDataMany(db, 'human', ['p0', 'missing_id', 'p199']);
+  assert.equal(batchCalls, 1);
+  assert.equal(partial.size, 2);
+  assert.equal(partial.get('p0'), expectedRaw.get('p0'));
+  assert.equal(partial.get('p199'), expectedRaw.get('p199'));
+  assert.equal(partial.has('missing_id'), false);
+});
+
+test('writeChangeset accepts raw JSON strings in r.data without double-encoding', async () => {
+  const db = database();
+  await register(db, 'alice');
+  const raw = JSON.stringify(T.clean('person', { given: 'Ada', notes: 'Preserved raw JSON' }));
+  const seq = await S.writeChangeset(db, 'human', 0, 'alice', 'Create raw', [
+    { entity_id: 'p1', kind: 'person', rev: 1, data: raw, deleted: 0, created_by: 'alice' },
+  ], 1);
+  assert.equal(seq, 1);
+  const stored = await S.entityDataMany(db, 'human', ['p1']);
+  assert.equal(stored.get('p1'), raw);
+  const parsed = await S.entityData(db, 'human', 'p1');
+  assert.equal(parsed.given, 'Ada');
+  assert.equal(parsed.notes, 'Preserved raw JSON');
+});

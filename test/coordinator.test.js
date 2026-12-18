@@ -594,3 +594,138 @@ test('concurrency: parallel tree commits and parallel comment add/edit/delete mu
     assert.equal(byId.get(deletableIds[i]).body, '');
   }
 });
+
+test('multi-person delete batches entity reads into 1 round-trip instead of K sequential queries', async () => {
+  for (const count of [20, 100, 200]) {
+    const db = database();
+    let sequentialEntityDataReads = 0;
+    let batchedEntityDataReadRoundTrips = 0;
+    let maxBindParams = 0;
+
+    const origPrepare = db.prepare.bind(db);
+    const origBatch = db.batch.bind(db);
+
+    db.prepare = (sql) => {
+      const stmt = origPrepare(sql);
+      const isSingleEntityData = /SELECT\s+data\s+FROM\s+entity\b/i.test(sql);
+      const isBatchEntityData = /SELECT\s+id,\s*data\s+FROM\s+entity\b/i.test(sql);
+      stmt._isBatchEntityData = isBatchEntityData;
+      const origBind = stmt.bind.bind(stmt);
+      stmt.bind = (...values) => {
+        if (isBatchEntityData) maxBindParams = Math.max(maxBindParams, values.length);
+        return origBind(...values);
+      };
+      if (isSingleEntityData) {
+        const origFirst = stmt.first.bind(stmt);
+        stmt.first = async () => {
+          sequentialEntityDataReads++;
+          return origFirst();
+        };
+      }
+      return stmt;
+    };
+
+    db.batch = async (stmts) => {
+      if (stmts.some((s) => s._isBatchEntityData)) {
+        batchedEntityDataReadRoundTrips++;
+      }
+      return origBatch(stmts);
+    };
+
+    const { request, coordinator } = await setupWithDO({ db });
+
+    // Seed `count` people with distinct notes.
+    const seedOps = Array.from({ length: count }, (_, i) => ({
+      id: `p${i}`,
+      kind: 'person',
+      base_rev: 0,
+      data: { given: `Person ${i}`, notes: `Notes-${i}-${'x'.repeat(200)}` },
+    }));
+    const seeded = await request('/tree/changesets', {
+      user: 'alice',
+      method: 'POST',
+      body: { ops: seedOps },
+    });
+    assert.equal(seeded.status, 201);
+
+    sequentialEntityDataReads = 0;
+    batchedEntityDataReadRoundTrips = 0;
+    maxBindParams = 0;
+
+    const deleteOps = Array.from({ length: count }, (_, i) => ({
+      id: `p${i}`,
+      base_rev: 1,
+      deleted: true,
+    }));
+    const deleted = await request('/tree/changesets', {
+      user: 'alice',
+      method: 'POST',
+      body: { ops: deleteOps },
+    });
+    assert.equal(deleted.status, 201);
+
+    assert.equal(
+      sequentialEntityDataReads,
+      0,
+      `K=${count}: expected 0 sequential SELECT data FROM entity queries, got ${sequentialEntityDataReads}`,
+    );
+    assert.equal(
+      batchedEntityDataReadRoundTrips,
+      1,
+      `K=${count}: expected 1 batched entity read round-trip, got ${batchedEntityDataReadRoundTrips}`,
+    );
+    assert.ok(maxBindParams <= 100, `K=${count}: expected <= 100 bind params, got ${maxBindParams}`);
+
+    const { changeset } = await deleted.json();
+    assert.equal(changeset.ops.length, count);
+    assert.equal(changeset.ops[0].data.notes, `Notes-0-${'x'.repeat(200)}`);
+    assert.equal(changeset.ops[count - 1].data.notes, `Notes-${count - 1}-${'x'.repeat(200)}`);
+
+    // Notes remain omitted from ValidationIndex while preserved in D1 entity and revision tables.
+    const idxEntry = coordinator().index.entities.get('p0');
+    assert.equal(idxEntry.deleted, 1);
+    assert.equal('notes' in idxEntry, false);
+    const saved = await S.entityData(db, 'human', 'p0');
+    assert.equal(saved.notes, `Notes-0-${'x'.repeat(200)}`);
+    const revRow = db.sqlite.prepare(
+      'SELECT data FROM revision WHERE tree_id = ? AND entity_id = ? AND rev = ?',
+    ).get('human', 'p0', 2);
+    assert.equal(JSON.parse(revRow.data).notes, `Notes-0-${'x'.repeat(200)}`);
+  }
+});
+
+test('deleting a person missing from D1 invalidates index and returns HTTP 409 Conflict', async () => {
+  const { db, request, coordinator } = await setupWithDO();
+
+  const seeded = await request('/tree/changesets', {
+    user: 'alice',
+    method: 'POST',
+    body: {
+      ops: [
+        { id: 'p1', kind: 'person', base_rev: 0, data: { given: 'Ada' } },
+        { id: 'p2', kind: 'person', base_rev: 0, data: { given: 'Charles' } },
+      ],
+    },
+  });
+  assert.equal(seeded.status, 201);
+  assert.ok(coordinator().index);
+
+  // Simulate an external writer removing p2 from D1 bypassing the DO.
+  db.sqlite.prepare('DELETE FROM entity WHERE tree_id = ? AND id = ?').run('human', 'p2');
+
+  const res = await request('/tree/changesets', {
+    user: 'alice',
+    method: 'POST',
+    body: {
+      ops: [
+        { id: 'p1', base_rev: 1, deleted: true },
+        { id: 'p2', base_rev: 1, deleted: true },
+      ],
+    },
+  });
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.equal(body.conflict, true);
+  assert.match(body.error, /p2 was changed by someone else/);
+  assert.equal(coordinator().index, null, 'missing deleted person must invalidate cached index');
+});

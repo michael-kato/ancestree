@@ -73,6 +73,29 @@ export async function entityData(db, treeId, id) {
   return row ? JSON.parse(row.data) : null;
 }
 
+const ENTITY_DATA_CHUNK_SIZE = 99;
+
+export async function entityDataMany(db, treeId, ids) {
+  const uniqueIds = [...new Set(ids)];
+  if (uniqueIds.length === 0) return new Map();
+  const stmts = [];
+  for (let i = 0; i < uniqueIds.length; i += ENTITY_DATA_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + ENTITY_DATA_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    stmts.push(
+      db.prepare(`SELECT id, data FROM entity WHERE tree_id = ? AND id IN (${placeholders})`).bind(treeId, ...chunk),
+    );
+  }
+  const batches = await db.batch(stmts);
+  const out = new Map();
+  for (const batch of batches) {
+    for (const row of batch.results) {
+      out.set(row.id, row.data);
+    }
+  }
+  return out;
+}
+
 export async function treeSeq(db, treeId) {
   const r = await db.prepare('SELECT seq FROM tree WHERE id = ?').bind(treeId).first();
   return r.seq;
@@ -97,7 +120,7 @@ export async function writeChangeset(db, treeId, expectedSeq, userId, message, r
       db.prepare('UPDATE tree SET seq = ? WHERE id = ?').bind(seq, treeId),
     ];
   for (const r of revs) {
-    const data = JSON.stringify(r.data);
+    const data = typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
     if (attributeOnly) {
       const expectedRev = r.rev - 1;
       stmts.push(
