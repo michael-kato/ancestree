@@ -7,19 +7,8 @@ const MAX_COMMIT_ATTEMPTS = 3;
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 
-// Fast synchronous 128-bit fingerprint of serialized entity data so no-op detection
-// matches JSON.stringify equality without retaining large person notes in memory.
 function hashData(data) {
-  const s = JSON.stringify(data);
-  let h1 = 0x811c9dc5, h2 = 0x9e3779b9, h3 = 0x85ebca6b, h4 = 0xc2b2ae35;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    h1 = Math.imul(h1 ^ c, 0x01000193);
-    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
-    h3 = Math.imul((h3 << 5) - h3 + c, 0xc2b2ae35);
-    h4 = Math.imul(h4 ^ (c * 31 + i), 0x27d4eb2d);
-  }
-  return `${s.length}:${h1 >>> 0}:${h2 >>> 0}:${h3 >>> 0}:${h4 >>> 0}`;
+  return S.hashDataString(JSON.stringify(data));
 }
 
 function edgeKey(kind, x, y) {
@@ -77,6 +66,50 @@ function compactEntry(id, kind, rev, deleted, created_by, d, dataHash) {
   };
 }
 
+function compactEntryFromRow(row, dataHash) {
+  const deleted = row.deleted ? 1 : 0;
+  if (row.kind === 'person') {
+    return {
+      id: row.id,
+      kind: 'person',
+      rev: row.rev,
+      deleted,
+      created_by: row.created_by,
+      locked: Boolean(row.locked),
+      given: row.given || '',
+      nickname: row.nickname || '',
+      surname: row.surname || '',
+      dataHash,
+    };
+  }
+  if (row.kind === 'parent') {
+    return {
+      id: row.id,
+      kind: 'parent',
+      rev: row.rev,
+      deleted,
+      created_by: row.created_by,
+      parent: row.parent,
+      child: row.child,
+      type: row.type,
+      dataHash,
+    };
+  }
+  return {
+    id: row.id,
+    kind: row.kind,
+    rev: row.rev,
+    deleted,
+    created_by: row.created_by,
+    a: row.a,
+    b: row.b,
+    type: row.type,
+    from: row.partner_from || '',
+    to: row.partner_to || '',
+    dataHash,
+  };
+}
+
 function edgeDataFromEntry(e) {
   return e.kind === 'parent'
     ? { parent: e.parent, child: e.child, type: e.type }
@@ -114,8 +147,20 @@ export class ValidationIndex {
   static fromRows(seq, rows) {
     const index = new ValidationIndex(seq);
     for (const row of rows) {
-      const data = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
-      const entry = compactEntry(row.id, row.kind, row.rev, row.deleted, row.created_by, data, hashData(data));
+      let entry;
+      if (row.deleted) {
+        if (row.data == null || 'given' in row) {
+          entry = compactEntryFromRow(row, null);
+        } else {
+          const data = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+          entry = compactEntry(row.id, row.kind, row.rev, row.deleted, row.created_by, data, null);
+        }
+      } else if (row.data_hash != null && (row.data == null || 'given' in row)) {
+        entry = compactEntryFromRow(row, row.data_hash);
+      } else {
+        const data = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+        entry = compactEntry(row.id, row.kind, row.rev, row.deleted, row.created_by, data, hashData(data));
+      }
       index.entities.set(entry.id, entry);
       if (!entry.deleted && entry.kind !== 'person') {
         index.#indexLiveEdge(entry);
@@ -356,7 +401,7 @@ export class ValidationIndex {
         r.deleted,
         prev?.created_by || r.created_by,
         r.data,
-        hashData(r.data),
+        r.deleted ? null : hashData(r.data),
       );
       this.entities.set(next.id, next);
       if (!next.deleted && next.kind !== 'person') {
