@@ -5,7 +5,15 @@ const EPS=1e-7;
 const length=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
 
 
-const hits=(a,b,c,padding)=>segmentClearance(a,b,c)<padding-EPS;
+function hitsRaw(ax,ay,bx,by,c,padding) {
+  const dx=bx-ax,dy=by-ay;
+  const len2=dx*dx+dy*dy;
+  let t=len2?((c.x-ax)*dx+(c.y-ay)*dy)/len2:0;
+  if(t<0)t=0;else if(t>1)t=1;
+  const px=ax+t*dx-c.x,py=ay+t*dy-c.y;
+  const limit=c.r+padding-EPS;
+  return px*px+py*py<limit*limit;
+}
 
 function createSpatialIndex(circles,padding) {
   const n=circles.length;
@@ -61,7 +69,6 @@ function createSpatialIndex(circles,padding) {
 
   const seen=useGrid?new Int32Array(n):null;
   let stamp=0;
-  const segA=[0,0],segB=[0,0];
 
   function nextStamp() {
     if(++stamp===0x7fffffff){seen.fill(0);stamp=1;}
@@ -72,14 +79,13 @@ function createSpatialIndex(circles,padding) {
     const sMinX=ax<bx?ax:bx,sMaxX=ax<bx?bx:ax;
     const sMinY=ay<by?ay:by,sMaxY=ay<by?by:ay;
     if(sMaxX<minX||sMinX>maxX||sMaxY<minY||sMinY>maxY)return false;
-    segA[0]=ax;segA[1]=ay;segB[0]=bx;segB[1]=by;
     if(!useGrid){
       for(let i=0;i<n;i++){
         const it=items[i];
         if(sMaxX<it.minX||sMinX>it.maxX||sMaxY<it.minY||sMinY>it.maxY)continue;
         const c=it.c;
         if(exclude1!==undefined&&(c.id===exclude1||c.id===exclude2))continue;
-        if(hits(segA,segB,c,pad))return true;
+        if(hitsRaw(ax,ay,bx,by,c,pad))return true;
       }
       return false;
     }
@@ -107,7 +113,7 @@ function createSpatialIndex(circles,padding) {
           if(sMaxX<it.minX||sMinX>it.maxX||sMaxY<it.minY||sMinY>it.maxY)continue;
           const c=it.c;
           if(exclude1!==undefined&&(c.id===exclude1||c.id===exclude2))continue;
-          if(hits(segA,segB,c,pad))return true;
+          if(hitsRaw(ax,ay,bx,by,c,pad))return true;
         }
       }
     }
@@ -122,23 +128,28 @@ function createSpatialIndex(circles,padding) {
     return true;
   }
 
-  function collectBlockers(points,pad,blockersSet) {
-    const added=[];
+  function collectWorldBlockers(points,basis,pad,blockersSet,blockerList) {
+    let added=0;
+    const ox=basis.ox,oy=basis.oy,tx=basis.tx,ty=basis.ty,nx=basis.nx,ny=basis.ny;
     const mark=useGrid?nextStamp():0;
     for(let i=1;i<points.length;i++){
       const a=points[i-1],b=points[i];
-      const ax=a[0],ay=a[1],bx=b[0],by=b[1];
-      const sMinX=ax<bx?ax:bx,sMaxX=ax<bx?bx:ax;
-      const sMinY=ay<by?ay:by,sMaxY=ay<by?by:ay;
+      const wax=ox+a[0]*tx+a[1]*nx,way=oy+a[0]*ty+a[1]*ny;
+      const wbx=ox+b[0]*tx+b[1]*nx,wby=oy+b[0]*ty+b[1]*ny;
+      const sMinX=wax<wbx?wax:wbx,sMaxX=wax<wbx?wbx:wax;
+      const sMinY=way<wby?way:wby,sMaxY=way<wby?wby:way;
       if(sMaxX<minX||sMinX>maxX||sMaxY<minY||sMinY>maxY)continue;
-      segA[0]=ax;segA[1]=ay;segB[0]=bx;segB[1]=by;
       if(!useGrid){
         for(let idx=0;idx<n;idx++){
           const it=items[idx];
           if(sMaxX<it.minX||sMinX>it.maxX||sMaxY<it.minY||sMinY>it.maxY)continue;
           const c=it.c;
-          if(blockersSet.has(c)||added.includes(c))continue;
-          if(hits(segA,segB,c,pad))added.push(c);
+          if(blockersSet.has(c))continue;
+          if(hitsRaw(wax,way,wbx,wby,c,pad)){
+            blockersSet.add(c);
+            blockerList.push({x:(c.x-ox)*tx+(c.y-oy)*ty,y:(c.x-ox)*nx+(c.y-oy)*ny,r:c.r,id:c.id});
+            added++;
+          }
         }
         continue;
       }
@@ -164,7 +175,12 @@ function createSpatialIndex(circles,padding) {
             if(sMaxX<it.minX||sMinX>it.maxX||sMaxY<it.minY||sMinY>it.maxY)continue;
             const c=it.c;
             if(blockersSet.has(c)){seen[idx]=mark;continue;}
-            if(hits(segA,segB,c,pad)){seen[idx]=mark;added.push(c);}
+            if(hitsRaw(wax,way,wbx,wby,c,pad)){
+              seen[idx]=mark;
+              blockersSet.add(c);
+              blockerList.push({x:(c.x-ox)*tx+(c.y-oy)*ty,y:(c.x-ox)*nx+(c.y-oy)*ny,r:c.r,id:c.id});
+              added++;
+            }
           }
         }
       }
@@ -172,7 +188,34 @@ function createSpatialIndex(circles,padding) {
     return added;
   }
 
-  return {hitsSegment,isClear,collectBlockers};
+  return {padding,hitsSegment,isClear,collectWorldBlockers};
+}
+
+export function createRoutingIndex(nodes,padding=CLEARANCE) {
+  const circles=new Array(nodes.length);
+  for(let i=0;i<nodes.length;i++){
+    const n=nodes[i];
+    circles[i]={x:n.x,y:n.y,r:n.card.width/2,id:n.id};
+  }
+  return createSpatialIndex(circles,padding);
+}
+
+function createLocalIndexView(worldIndex,basis) {
+  const ox=basis.ox,oy=basis.oy,tx=basis.tx,ty=basis.ty,nx=basis.nx,ny=basis.ny;
+  return {
+    isClear(points,pad,exclude1,exclude2) {
+      for(let i=1;i<points.length;i++){
+        const a=points[i-1],b=points[i];
+        const wax=ox+a[0]*tx+a[1]*nx,way=oy+a[0]*ty+a[1]*ny;
+        const wbx=ox+b[0]*tx+b[1]*nx,wby=oy+b[0]*ty+b[1]*ny;
+        if(worldIndex.hitsSegment(wax,way,wbx,wby,pad,exclude1,exclude2))return false;
+      }
+      return true;
+    },
+    collectBlockers(points,pad,blockersSet,blockerList) {
+      return worldIndex.collectWorldBlockers(points,basis,pad,blockersSet,blockerList);
+    },
+  };
 }
 
 function coordinates(start,end,circles,padding,axis) {
@@ -180,78 +223,190 @@ function coordinates(start,end,circles,padding,axis) {
   return [...new Set([start[axis],end[axis],...circles.flatMap(c=>[c[key]-c.r-padding,c[key]+c.r+padding])])].sort((a,b)=>a-b);
 }
 
-function heapPush(heap,entry) {
-  let i=heap.length;
-  heap.push(entry);
-  while(i>0){
-    const parent=(i-1)>>1;
-    if(heap[parent].score<=entry.score)break;
-    heap[i]=heap[parent];
-    i=parent;
+let astarBest=new Float64Array(4096);
+let astarPrev=new Int32Array(4096);
+let astarSeen=new Int32Array(4096);
+let astarStamp=0;
+let astarHeapKey=new Int32Array(4096);
+let astarHeapCost=new Float64Array(4096);
+let astarHeapScore=new Float64Array(4096);
+
+function ensureAstarState(totalStates) {
+  if(astarBest.length<totalStates){
+    let cap=astarBest.length;
+    while(cap<totalStates)cap<<=1;
+    astarBest=new Float64Array(cap);
+    astarPrev=new Int32Array(cap);
+    astarSeen=new Int32Array(cap);
+    astarStamp=0;
   }
-  heap[i]=entry;
 }
 
-function heapPop(heap) {
-  const top=heap[0];
-  const last=heap.pop();
-  const len=heap.length;
-  if(len>0){
-    let i=0;
-    while(true){
-      const left=(i<<1)+1;
-      if(left>=len)break;
-      let smallest=left;
-      const right=left+1;
-      if(right<len&&heap[right].score<heap[left].score)smallest=right;
-      if(last.score<=heap[smallest].score)break;
-      heap[i]=heap[smallest];
-      i=smallest;
+function growAstarHeap() {
+  const nextCap=astarHeapKey.length<<1;
+  const nk=new Int32Array(nextCap);nk.set(astarHeapKey);astarHeapKey=nk;
+  const nc=new Float64Array(nextCap);nc.set(astarHeapCost);astarHeapCost=nc;
+  const ns=new Float64Array(nextCap);ns.set(astarHeapScore);astarHeapScore=ns;
+}
+
+function buildChords(coords,circles,padding,horizontal) {
+  const n=coords.length,m=circles.length;
+  const chords=new Array(n);
+  for(let i=0;i<n;i++){
+    const v=coords[i];
+    let list=null;
+    for(let j=0;j<m;j++){
+      const c=circles[j];
+      const limit=c.r+padding-EPS;
+      const d=v-(horizontal?c.y:c.x);
+      if(d>=limit||d<=-limit)continue;
+      const half=Math.sqrt(limit*limit-d*d);
+      const center=horizontal?c.x:c.y;
+      if(!list)list=[];
+      list.push(center-half,center+half);
     }
-    heap[i]=last;
+    chords[i]=list;
   }
-  return top;
+  return chords;
 }
 
-function visit(current,ax,ay,next,bx,by,axis,blockerIndex,padding,endX,endY,heap,best,previous,direction,maxCost) {
-  if(current.initial&&axis===1&&(by-ay)*direction<-EPS)return;
-  const span=axis===0?Math.abs(bx-ax):Math.abs(by-ay);
-  const cost=current.cost+span+(axis===current.axis?0:12);
-  const score=cost+Math.abs(bx-endX)+Math.abs(by-endY);
-  if(score>=maxCost)return;
-  const key=next*2+axis;
-  if(cost>=(best.get(key)??Infinity))return;
-  if(blockerIndex.hitsSegment(ax,ay,bx,by,padding))return;
-  best.set(key,cost);previous.set(key,current.key);
-  heapPush(heap,{id:next,key,axis,cost,score});
+function hitsChord(chords,lo,hi) {
+  if(!chords)return false;
+  for(let i=0;i<chords.length;i+=2){
+    if(lo<chords[i+1]&&hi>chords[i])return true;
+  }
+  return false;
 }
 
-function gridRoute(start,end,circles,blockerIndex,padding,direction,maxCost=Infinity) {
+function gridRoute(start,end,circles,padding,direction,maxCost=Infinity) {
   const xs=coordinates(start,end,circles,padding,0),ys=coordinates(start,end,circles,padding,1);
   const nx=xs.length,ny=ys.length;
   const first=ys.indexOf(start[1])*nx+xs.indexOf(start[0]),last=ys.indexOf(end[1])*nx+xs.indexOf(end[0]);
   const endX=end[0],endY=end[1];
-  const axis=direction?1:0,key=first*2+axis;
-  const heap=[{id:first,key,axis,cost:0,score:0,initial:true}],best=new Map([[key,0]]),previous=new Map();
-  while(heap.length){
-    const current=heapPop(heap);
-    if(current.score>=maxCost)return null;
-    if(current.cost!==best.get(current.key))continue;
-    if(current.id===last){
+  const startAxis=direction?1:0,startKey=(first<<1)|startAxis;
+  const totalStates=nx*ny*2;
+  ensureAstarState(totalStates);
+  if(++astarStamp===0x7fffffff){astarSeen.fill(0);astarStamp=1;}
+  const stamp=astarStamp;
+  const best=astarBest,previous=astarPrev,seen=astarSeen;
+  const rowChords=buildChords(ys,circles,padding,true);
+  const colChords=buildChords(xs,circles,padding,false);
+  let heapKey=astarHeapKey,heapCost=astarHeapCost,heapScore=astarHeapScore;
+  let heapSize=1;
+  heapKey[0]=startKey;
+  heapCost[0]=0;
+  heapScore[0]=0;
+  seen[startKey]=stamp;
+  best[startKey]=0;
+  previous[startKey]=-1;
+
+  let isInitial=true;
+  while(heapSize>0){
+    const curKey=heapKey[0];
+    const curCost=heapCost[0];
+    const curScore=heapScore[0];
+    heapSize--;
+    if(heapSize>0){
+      const lastKey=heapKey[heapSize];
+      const lastCost=heapCost[heapSize];
+      const lastScore=heapScore[heapSize];
+      let i=0;
+      while(true){
+        const left=(i<<1)+1;
+        if(left>=heapSize)break;
+        let smallest=left;
+        const right=left+1;
+        if(right<heapSize&&heapScore[right]<heapScore[left])smallest=right;
+        if(lastScore<=heapScore[smallest])break;
+        heapKey[i]=heapKey[smallest];
+        heapCost[i]=heapCost[smallest];
+        heapScore[i]=heapScore[smallest];
+        i=smallest;
+      }
+      heapKey[i]=lastKey;
+      heapCost[i]=lastCost;
+      heapScore[i]=lastScore;
+    }
+    const initial=isInitial;
+    isInitial=false;
+    if(curScore>=maxCost)return null;
+    if(curCost!==best[curKey])continue;
+    const id=curKey>>1;
+    if(id===last){
       const route=[];
-      for(let k=current.key;k!==undefined;k=previous.get(k)){
-        const id=Math.floor(k/2);
-        route.push([xs[id%nx],ys[Math.floor(id/nx)]]);
+      for(let k=curKey;k!==-1;k=previous[k]){
+        const cell=k>>1;
+        route.push([xs[cell%nx],ys[(cell/nx)|0]]);
       }
       route.reverse();
       return route;
     }
-    const id=current.id,ix=id%nx,iy=Math.floor(id/nx);
+    const curAxis=curKey&1;
+    const ix=id%nx,iy=(id/nx)|0;
     const ax=xs[ix],ay=ys[iy];
-    if(ix>0)visit(current,ax,ay,id-1,xs[ix-1],ay,0,blockerIndex,padding,endX,endY,heap,best,previous,direction,maxCost);
-    if(ix<nx-1)visit(current,ax,ay,id+1,xs[ix+1],ay,0,blockerIndex,padding,endX,endY,heap,best,previous,direction,maxCost);
-    if(iy>0)visit(current,ax,ay,id-nx,ax,ys[iy-1],1,blockerIndex,padding,endX,endY,heap,best,previous,direction,maxCost);
-    if(iy<ny-1)visit(current,ax,ay,id+nx,ax,ys[iy+1],1,blockerIndex,padding,endX,endY,heap,best,previous,direction,maxCost);
+    const turnH=curAxis===0?0:12;
+    const turnV=curAxis===1?0:12;
+    const dyEnd=Math.abs(ay-endY);
+    const dxEnd=Math.abs(ax-endX);
+    const rChords=rowChords[iy];
+    const cChords=colChords[ix];
+
+    if(ix>0){
+      const bx=xs[ix-1];
+      const cost=curCost+(ax-bx)+turnH;
+      const score=cost+Math.abs(bx-endX)+dyEnd;
+      const key=((id-1)<<1);
+      if(score<maxCost&&(seen[key]!==stamp||cost<best[key])&&!hitsChord(rChords,bx,ax)){
+        seen[key]=stamp;best[key]=cost;previous[key]=curKey;
+        if(heapSize===heapKey.length){growAstarHeap();heapKey=astarHeapKey;heapCost=astarHeapCost;heapScore=astarHeapScore;}
+        let i=heapSize++;
+        while(i>0){const p=(i-1)>>1;if(heapScore[p]<=score)break;heapKey[i]=heapKey[p];heapCost[i]=heapCost[p];heapScore[i]=heapScore[p];i=p;}
+        heapKey[i]=key;heapCost[i]=cost;heapScore[i]=score;
+      }
+    }
+    if(ix<nx-1){
+      const bx=xs[ix+1];
+      const cost=curCost+(bx-ax)+turnH;
+      const score=cost+Math.abs(bx-endX)+dyEnd;
+      const key=((id+1)<<1);
+      if(score<maxCost&&(seen[key]!==stamp||cost<best[key])&&!hitsChord(rChords,ax,bx)){
+        seen[key]=stamp;best[key]=cost;previous[key]=curKey;
+        if(heapSize===heapKey.length){growAstarHeap();heapKey=astarHeapKey;heapCost=astarHeapCost;heapScore=astarHeapScore;}
+        let i=heapSize++;
+        while(i>0){const p=(i-1)>>1;if(heapScore[p]<=score)break;heapKey[i]=heapKey[p];heapCost[i]=heapCost[p];heapScore[i]=heapScore[p];i=p;}
+        heapKey[i]=key;heapCost[i]=cost;heapScore[i]=score;
+      }
+    }
+    if(iy>0){
+      const by=ys[iy-1];
+      if(!initial||(by-ay)*direction>=-EPS){
+        const cost=curCost+(ay-by)+turnV;
+        const score=cost+dxEnd+Math.abs(by-endY);
+        const key=((id-nx)<<1)|1;
+        if(score<maxCost&&(seen[key]!==stamp||cost<best[key])&&!hitsChord(cChords,by,ay)){
+          seen[key]=stamp;best[key]=cost;previous[key]=curKey;
+          if(heapSize===heapKey.length){growAstarHeap();heapKey=astarHeapKey;heapCost=astarHeapCost;heapScore=astarHeapScore;}
+          let i=heapSize++;
+          while(i>0){const p=(i-1)>>1;if(heapScore[p]<=score)break;heapKey[i]=heapKey[p];heapCost[i]=heapCost[p];heapScore[i]=heapScore[p];i=p;}
+          heapKey[i]=key;heapCost[i]=cost;heapScore[i]=score;
+        }
+      }
+    }
+    if(iy<ny-1){
+      const by=ys[iy+1];
+      if(!initial||(by-ay)*direction>=-EPS){
+        const cost=curCost+(by-ay)+turnV;
+        const score=cost+dxEnd+Math.abs(by-endY);
+        const key=((id+nx)<<1)|1;
+        if(score<maxCost&&(seen[key]!==stamp||cost<best[key])&&!hitsChord(cChords,ay,by)){
+          seen[key]=stamp;best[key]=cost;previous[key]=curKey;
+          if(heapSize===heapKey.length){growAstarHeap();heapKey=astarHeapKey;heapCost=astarHeapCost;heapScore=astarHeapScore;}
+          let i=heapSize++;
+          while(i>0){const p=(i-1)>>1;if(heapScore[p]<=score)break;heapKey[i]=heapKey[p];heapCost[i]=heapCost[p];heapScore[i]=heapScore[p];i=p;}
+          heapKey[i]=key;heapCost[i]=cost;heapScore[i]=score;
+        }
+      }
+    }
   }
   return null;
 }
@@ -276,24 +431,23 @@ function route(start,end,index,padding,direction=0,maxCost=Infinity) {
   const blockers=new Set();
   const blockerList=[];
   for(;;){
-    const added=index.collectBlockers(points,padding,blockers);
-    if(!added.length)return simplify(points);
-    for(const c of added){blockers.add(c);blockerList.push(c);}
-    const blockerIndex=createSpatialIndex(blockerList,padding);
-    points=gridRoute(start,end,blockerList,blockerIndex,padding,direction,maxCost);
+    const added=index.collectBlockers(points,padding,blockers,blockerList);
+    if(!added)return simplify(points);
+    points=gridRoute(start,end,blockerList,padding,direction,maxCost);
     if(!points)return null;
   }
 }
 
 function frame(origin,normal) {
-  const tangent=[normal[1],-normal[0]];
+  const ox=origin[0],oy=origin[1];
+  const nx=normal[0],ny=normal[1];
+  const tx=ny,ty=-nx;
   return {
-    local:([x,y])=>[(x-origin[0])*tangent[0]+(y-origin[1])*tangent[1],(x-origin[0])*normal[0]+(y-origin[1])*normal[1]],
-    world:([x,y])=>[origin[0]+x*tangent[0]+y*normal[0],origin[1]+x*tangent[1]+y*normal[1]],
+    ox,oy,nx,ny,tx,ty,
+    local:([x,y])=>[(x-ox)*tx+(y-oy)*ty,(x-ox)*nx+(y-oy)*ny],
+    world:([x,y])=>[ox+x*tx+y*nx,oy+x*ty+y*ny],
   };
 }
-
-const circlesIn=(nodes,basis)=>nodes.map(n=>{const [x,y]=basis.local([n.x,n.y]);return {x,y,r:n.card.width/2,id:n.id};});
 
 function departureScore(p) {
   const points=simplify([[0,0],...p]);
@@ -332,11 +486,22 @@ function bestDeparture(stem,target,entries,index,padding,direction) {
   return best;
 }
 
-function aroundStartingCouple(target,entries,circles,index,padding) {
-  const center=circles.filter(c=>Math.abs(c.y)<EPS&&c.id!==target.id);
+function aroundStartingCouple(target,entries,nodes,basis,index,padding) {
+  const ox=basis.ox,oy=basis.oy,tx=basis.tx,ty=basis.ty,nx=basis.nx,ny=basis.ny;
   const side=target.x<0?-1:1;
-  const below=Math.max(64,...center.map(c=>c.r+padding+16));
-  const outside=Math.max(64,...center.map(c=>side*c.x+c.r+padding+16));
+  let below=64,outside=64;
+  for(let i=0;i<nodes.length;i++){
+    const n=nodes[i];
+    if(n.id===target.id)continue;
+    const ly=(n.x-ox)*nx+(n.y-oy)*ny;
+    if(Math.abs(ly)>=EPS)continue;
+    const lx=(n.x-ox)*tx+(n.y-oy)*ty;
+    const r=n.card.width/2;
+    const b=r+padding+16;
+    const o=side*lx+r+padding+16;
+    if(b>below)below=b;
+    if(o>outside)outside=o;
+  }
   const exit=[[0,0],[0,below],[side*outside,below]];
   if(!index.isClear(exit,padding))return null;
   const rest=bestDeparture(exit.at(-1),target,entries,index,padding,0);
@@ -352,12 +517,14 @@ function perpendicularRoute(target,entries,index,padding,sign) {
   }
 }
 
-export function routeChild(junction,normal,child,nodes,padding=CLEARANCE,forward=false) {
-  const origin=[junction.x,junction.y],basis=frame(origin,normal),circles=circlesIn(nodes,basis);
-  const index=createSpatialIndex(circles,padding);
-  const target=circles.find(c=>c.id===child.id),sign=forward||target.y>=0?1:-1;
+export function routeChild(junction,normal,child,nodes,padding=CLEARANCE,forward=false,routingIndex=null) {
+  const origin=[junction.x,junction.y],basis=frame(origin,normal);
+  const worldIndex=routingIndex&&padding<=routingIndex.padding?routingIndex:createRoutingIndex(nodes,padding);
+  const index=createLocalIndexView(worldIndex,basis);
+  const [tx,ty]=basis.local([child.x,child.y]);
+  const target={x:tx,y:ty,r:child.card.width/2,id:child.id},sign=forward||target.y>=0?1:-1;
   const entries=[[0,-sign],[target.x>=0?-1:1,0],[0,sign],[target.x>=0?1:-1,0]];
-  const around=forward&&target.y<0&&aroundStartingCouple(target,entries,circles,index,padding);
+  const around=forward&&target.y<0&&aroundStartingCouple(target,entries,nodes,basis,index,padding);
   if(around)return around.map(basis.world);
   const candidate=perpendicularRoute(target,entries,index,padding,sign);
   if(candidate)return candidate.map(basis.world);
@@ -382,10 +549,11 @@ function alternatePair(a,b,last,index,padding) {
   }
 }
 
-export function routePair(a,b,nodes,padding=CLEARANCE) {
+export function routePair(a,b,nodes,padding=CLEARANCE,routingIndex=null) {
   const dx=b.x-a.x,dy=b.y-a.y,distance=Math.hypot(dx,dy),normal=[-dy/distance,dx/distance];
-  const basis=frame([a.x,a.y],normal),circles=circlesIn(nodes,basis),last=basis.local([b.x,b.y]);
-  const index=createSpatialIndex(circles,padding);
+  const basis=frame([a.x,a.y],normal),last=basis.local([b.x,b.y]);
+  const worldIndex=routingIndex&&padding<=routingIndex.padding?routingIndex:createRoutingIndex(nodes,padding);
+  const index=createLocalIndexView(worldIndex,basis);
   const start=[a.card.width/2,0],end=[last[0]-b.card.width/2,0];
   if(index.isClear([start,end],padding,a.id,b.id))return [start,end].map(basis.world);
   const first=[start[0]+padding+16,0],final=[end[0]-padding-16,0];
@@ -396,14 +564,14 @@ export function routePair(a,b,nodes,padding=CLEARANCE) {
   throw new RouteUnavailable(`No clear parent connector for ${a.id} and ${b.id}`);
 }
 
-export function splitConnector(points,nodes=[],parents=[]) {
+export function splitConnector(points,nodes=[],parents=[],nodeIndex=null) {
   let remaining=points.slice(1).reduce((sum,p,i)=>sum+length(points[i],p),0)/2;
   for(let i=1;i<points.length;i++){
     const a=points[i-1],b=points[i],span=length(a,b);
     if(span<EPS)continue;
     if(remaining>span+EPS){remaining-=span;continue;}
     const x=a[0]+(b[0]-a[0])*remaining/span,y=a[1]+(b[1]-a[1])*remaining/span;
-    return {junction:{x,y,normal:[-(b[1]-a[1])/span,(b[0]-a[0])/span]},paths:[bezierPath([...points.slice(0,i),[x,y]],nodes,parents.slice(0,1)),bezierPath([...points.slice(i).reverse(),[x,y]],nodes,parents.slice(1,2))]};
+    return {junction:{x,y,normal:[-(b[1]-a[1])/span,(b[0]-a[0])/span]},paths:[bezierPath([...points.slice(0,i),[x,y]],nodes,parents.slice(0,1),undefined,nodeIndex),bezierPath([...points.slice(i).reverse(),[x,y]],nodes,parents.slice(1,2),undefined,nodeIndex)]};
   }
   throw new Error('A parent connector must have positive length');
 }
