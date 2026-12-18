@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import * as T from '../public/tree.js';
 import * as G from '../public/view.js';
+import { announce, ensureLiveRegions } from '../public/announce.js';
 
 const LABELABLE = new Set(['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA', 'METER', 'OUTPUT', 'PROGRESS']);
 
@@ -193,9 +194,11 @@ function createDom() {
 
 function loadApp() {
   const { document, Node, toast } = createDom();
+  ensureLiveRegions(document);
+  const announcements = [];
   const src = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
     .replace(/^import .*$/gm, '')
-    .replace(/\nroute\(\);\s*$/, '\n({ dateField, placeField, formView, savePerson, setV: (v) => { V = v; } });\n');
+    .replace(/\nroute\(\);\s*$/, '\n({ dateField, placeField, formView, savePerson, toast, setV: (v) => { V = v; } });\n');
 
   class FakeEvent {
     constructor(type) { this.type = type; this.defaultPrevented = false; }
@@ -207,6 +210,10 @@ function loadApp() {
     G,
     familyLayout: () => ({}),
     d3: {},
+    announce: (msg, opts = {}) => {
+      announcements.push({ msg, politeness: opts.politeness || 'polite' });
+      return announce(msg, { ...opts, doc: document, schedule: (fn) => { fn(); return 1; }, cancel: () => {} });
+    },
     document,
     Node,
     Event: FakeEvent,
@@ -223,7 +230,7 @@ function loadApp() {
     console,
   };
   const exports = vm.runInNewContext(src, ctx, { filename: 'public/app.js' });
-  return { ...exports, document, toast, Event: FakeEvent };
+  return { ...exports, document, toastEl: toast, announcements, Event: FakeEvent };
 }
 
 function countLabelableDescendants(el) {
@@ -318,8 +325,8 @@ test('placeField renders a named sibling listbox outside label', () => {
   assert.equal(document.getElementById(labelledBy).textContent, 'Birthplace');
 });
 
-test('blank-name submit shows inline alert, marks name inputs invalid, focuses given, and clears on input', async () => {
-  const { formView, savePerson, setV, document, Event } = loadApp();
+test('blank-name submit shows inline error, announces assertively, marks name inputs invalid, focuses given, and clears on input', async () => {
+  const { formView, savePerson, setV, document, announcements, Event } = loadApp();
   setV({ state: T.fromRows(0, []), selected: null, form: { type: 'add', relation: 'first' } });
 
   const form = formView();
@@ -330,25 +337,45 @@ test('blank-name submit shows inline alert, marks name inputs invalid, focuses g
   form.elements.birth.focus();
   await savePerson(form, null);
 
-  const alertEl = form.querySelector('[role="alert"]');
-  assert.ok(alertEl, 'form must contain an inline role="alert" error element');
-  assert.equal(alertEl.hidden, false);
-  assert.match(alertEl.textContent, /first name/i);
+  const errorEl = form.querySelector('#person-name-error') || document.getElementById('person-name-error');
+  assert.ok(errorEl, 'form must contain #person-name-error');
+  assert.equal(errorEl.getAttribute('role'), null, 'inline error should delegate alerting to shared live region');
+  assert.equal(errorEl.hidden, false);
+  assert.match(errorEl.textContent, /first name/i);
   assert.equal(document.activeElement, form.elements.given);
+  assert.ok(announcements.length >= 1, 'blank-name submit must announce assertively');
+  assert.ok(announcements.every((a) => a.politeness === 'assertive'));
+  assert.match(document.getElementById('live-alert').textContent, /first name/i);
 
   for (const k of ['given', 'surname', 'nickname']) {
     assert.equal(form.elements[k].getAttribute('aria-invalid'), 'true');
-    assert.equal(form.elements[k].getAttribute('aria-describedby'), alertEl.id);
+    assert.equal(form.elements[k].getAttribute('aria-describedby'), errorEl.id);
   }
 
   form.elements.surname.value = 'Kato';
   form.elements.surname.dispatchEvent(new Event('input'));
-  assert.equal(alertEl.hidden, true);
-  assert.equal(alertEl.textContent, '');
+  assert.equal(errorEl.hidden, true);
+  assert.equal(errorEl.textContent, '');
   for (const k of ['given', 'surname', 'nickname']) {
     assert.equal(form.elements[k].getAttribute('aria-invalid'), null);
     assert.equal(form.elements[k].getAttribute('aria-describedby'), null);
   }
+});
+
+test('toast routes status messages politely and errors assertively through shared announcer', () => {
+  const { toast, toastEl, document, announcements } = loadApp();
+
+  toast('Person saved');
+  assert.equal(toastEl.hidden, false);
+  assert.equal(toastEl.textContent, 'Person saved');
+  assert.equal(announcements.at(-1).politeness, 'polite');
+  assert.equal(document.getElementById('live-status').textContent, 'Person saved');
+
+  toast('Could not save changes', 'error');
+  assert.equal(toastEl.hidden, false);
+  assert.equal(toastEl.className, 'toast error');
+  assert.equal(announcements.at(-1).politeness, 'assertive');
+  assert.equal(document.getElementById('live-alert').textContent, 'Could not save changes');
 });
 
 test('invalid death date opens collapsed More details and focuses death input with inline error', async () => {

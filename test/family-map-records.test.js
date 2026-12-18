@@ -6,6 +6,7 @@ import { fullName } from '../public/family-map/layout.js';
 import {
   partnerDates,
   describeRecord,
+  connectionSummary,
   bindEdgeAccessibility,
   renderConnectionPanel,
   renderRelativesList,
@@ -110,11 +111,13 @@ test('path.edge elements receive keyboard attributes and Enter/Space renders mer
   const panelContainer = createElement('section');
   panelContainer.hidden = true;
   const inspectedPeople = [];
+  const announced = [];
   const onInspect = edge => renderConnectionPanel(panelContainer, edge, {
     state,
     name,
     onInspectPerson: personId => inspectedPeople.push(personId),
     doc: mockDoc,
+    announce: (msg, opts) => announced.push({ msg, opts }),
   });
 
   const sel = mockSelection(links);
@@ -157,6 +160,13 @@ test('path.edge elements receive keyboard attributes and Enter/Space renders mer
   const secondText = collectText(panelContainer);
   assert.match(secondText, /Birth parent/);
   assert.match(secondText, /Adoptive parent/);
+
+  assert.equal(announced.length, 2);
+  assert.equal(announced[0].opts.politeness, 'polite');
+  assert.equal(announced[0].msg, connectionSummary(state, links[0], name));
+  assert.match(announced[0].msg, /Selected connection: Marriage \(1950–1982\)/);
+  assert.equal(announced[1].opts.politeness, 'polite');
+  assert.equal(announced[1].msg, connectionSummary(state, links[1], name));
 });
 
 test('renderRelativesList includes record types, partner dates, and person buttons', () => {

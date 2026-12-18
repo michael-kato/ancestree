@@ -73,7 +73,14 @@ export function bindEdgeAccessibility(selection, { describe, onInspect }) {
     });
 }
 
-export function renderConnectionPanel(container, edge, { state, name, onInspectPerson, doc = document }) {
+export function connectionSummary(state, edge, name) {
+  if (!edge?.refs?.length) return '';
+  const items = edge.refs.map(id => describeRecord(state, id, name)).filter(Boolean);
+  if (!items.length) return '';
+  return `Selected connection: ${items.join('; ')}`;
+}
+
+export function renderConnectionPanel(container, edge, { state, name, onInspectPerson, doc = document, announce } = {}) {
   if (!container) return;
   if (!edge || !edge.refs?.length) {
     container.replaceChildren();
@@ -113,6 +120,10 @@ export function renderConnectionPanel(container, edge, { state, name, onInspectP
   }
   container.hidden = false;
   container.replaceChildren(heading, list);
+  if (typeof announce === 'function') {
+    const summary = connectionSummary(state, edge, name);
+    if (summary) announce(summary, { politeness: 'polite' });
+  }
 }
 
 export function renderRelativesList(list, personId, { state, relations, name, onInspectPerson, onInspectEdge, doc = document }) {
