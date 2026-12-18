@@ -189,6 +189,19 @@ function serializeEntityRaw(row) {
   return `{"id":${JSON.stringify(row.id)},"kind":${JSON.stringify(row.kind)},"rev":${row.rev},"data":${row.data},"deleted":${row.deleted},"created_seq":${row.created_seq},"seq":${row.seq},"created_by":${JSON.stringify(row.created_by ?? null)}}`;
 }
 
+function serializeOpRaw(op) {
+  return `{"entity_id":${JSON.stringify(op.entity_id)},"kind":${JSON.stringify(op.kind)},"rev":${op.rev},"data":${op.data},"deleted":${op.deleted},"created_by":${JSON.stringify(op.created_by ?? null)}}`;
+}
+
+function serializeChangesetRaw(cs) {
+  const opsJson = cs.ops.length ? `[${cs.ops.map(serializeOpRaw).join(',')}]` : '[]';
+  return `{"seq":${cs.seq},"user_id":${JSON.stringify(cs.user_id)},"user_name":${JSON.stringify(cs.user_name ?? null)},"message":${JSON.stringify(cs.message)},"created_at":${cs.created_at},"ops":${opsJson}}`;
+}
+
+function serializeChangesetsRaw(sets) {
+  return sets.length ? `[${sets.map(serializeChangesetRaw).join(',')}]` : '[]';
+}
+
 async function getTree(c) {
   // Read the sequence before entities so polling cannot miss an edit.
   const tree = c.tree;
@@ -267,10 +280,45 @@ const after = (c, name) => Math.max(0, Number.parseInt(c.url.searchParams.get(na
 async function log(c) {
   const cursor = after(c, 'after');
   if (cursor >= c.tree.seq) return json({ changesets: [], more: false });
-  const sets = await S.changesets(c.env.DB, c.tree.id, cursor, PAGE);
+
+  const cache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+  const cacheKey = cache && cursor + PAGE <= c.tree.seq
+    ? new Request(`${c.url.origin}/__cache/log/${encodeURIComponent(c.tree.id)}/${cursor}/${PAGE}`)
+    : null;
+  const fullHeaders = {
+    'content-type': 'application/json',
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'public, max-age=31536000, immutable',
+  };
+  if (cacheKey) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return new Response(cached.body, { status: 200, headers: fullHeaders });
+    }
+  }
+
+  const sets = await S.changesetsRaw(c.env.DB, c.tree.id, cursor, PAGE);
   const full = sets.length === PAGE;
-  // A full page can never change, so the browser may keep it forever.
-  return json({ changesets: sets, more: full }, 200, full ? { 'cache-control': 'private, max-age=31536000, immutable' } : {});
+  const body = `{"changesets":${serializeChangesetsRaw(sets)},"more":${full}}`;
+  if (full) {
+    // A full page can never change, so browsers and the edge may keep it forever.
+    if (cache) {
+      const putKey = cacheKey || new Request(`${c.url.origin}/__cache/log/${encodeURIComponent(c.tree.id)}/${cursor}/${PAGE}`);
+      const edgeResponse = new Response(body, { status: 200, headers: fullHeaders });
+      const put = cache.put(putKey, edgeResponse);
+      if (c.ctx?.waitUntil) c.ctx.waitUntil(put);
+      else await put;
+    }
+    return new Response(body, { status: 200, headers: fullHeaders });
+  }
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'no-store',
+    },
+  });
 }
 
 async function changes(c) {
@@ -283,13 +331,21 @@ async function changes(c) {
     return json({ changesets: [], comments: [], next: since, next_comment: commentSince, more: false });
   }
   const [sets, notes] = await Promise.all([
-    wantChanges ? S.changesets(c.env.DB, c.tree.id, since, PAGE) : [],
+    wantChanges ? S.changesetsRaw(c.env.DB, c.tree.id, since, PAGE) : [],
     wantComments ? S.commentsSince(c.env.DB, c.tree.id, commentSince, PAGE) : [],
   ]);
   const next = sets.length ? sets[sets.length - 1].seq : since;
   const nextComment = notes.length ? notes[notes.length - 1].seq : commentSince;
   const more = sets.length === PAGE || notes.length === PAGE;
-  return json({ changesets: sets, comments: notes, next, next_comment: nextComment, more });
+  const body = `{"changesets":${serializeChangesetsRaw(sets)},"comments":${JSON.stringify(notes)},"next":${next},"next_comment":${nextComment},"more":${more}}`;
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'no-store',
+    },
+  });
 }
 
 async function listComments(c) {
