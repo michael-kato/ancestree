@@ -306,8 +306,7 @@ async function addComment(c) {
     body: str(c.body.body, 'Comment', 1, 4000),
     created_at: c.now,
   };
-  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'POST', { treeId: c.tree.id, note });
-  if (!r.ok) return r;
+  await S.addComment(c.env.DB, c.tree.id, note);
   return json({ comment: { ...note, user_name: c.user.name } }, 201);
 }
 
@@ -322,19 +321,13 @@ async function ownComment(c) {
 async function editComment(c) {
   await ownComment(c);
   const body = str(c.body.body, 'Comment', 1, 4000);
-  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'PATCH', {
-    treeId: c.tree.id, id: c.params.id, body, now: c.now,
-  });
-  if (!r.ok) return r;
+  await S.editComment(c.env.DB, c.tree.id, c.params.id, body, c.now);
   return json({ ok: true });
 }
 
 async function deleteComment(c) {
   await ownComment(c);
-  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'DELETE', {
-    treeId: c.tree.id, id: c.params.id, now: c.now,
-  });
-  if (!r.ok) return r;
+  await S.deleteComment(c.env.DB, c.tree.id, c.params.id, c.now);
   return json({ ok: true });
 }
 
