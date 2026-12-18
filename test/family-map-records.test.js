@@ -198,11 +198,64 @@ test('renderRelativesList includes record types, partner dates, and person butto
   assert.deepEqual(selected, ['p2']);
 });
 
-test('family-map index.html defines keyboard focus styles and non-pointer-only hint', () => {
+test('renderRelativesList renders relationship inspection buttons when onInspectEdge matches a chart link', () => {
+  const state = fixtureState();
+  const rels = relatives(state);
+  const name = id => fullName(state.entities.get(id)?.data || {});
+  const list = createElement('ul');
+  const panelContainer = createElement('section');
+  panelContainer.hidden = true;
+  const chartLinks = [
+    { id: 'u:p1+p2:p2', source: 'p2', target: 'p2', refs: ['r-mar', 'r-adopt'] },
+    { id: 'u:p1+p2:p3', source: 'p1', target: 'p3', refs: ['r-birth', 'r-adopt'] },
+  ];
+
+  renderRelativesList(list, 'p1', {
+    state,
+    relations: rels,
+    name,
+    onInspectPerson: () => {},
+    onInspectEdge: (ref, relative) => {
+      const edge = chartLinks.find(e => e.refs.includes(ref) && (e.target === relative.id || e.source === relative.id))
+        || chartLinks.find(e => e.refs.includes(ref));
+      return edge
+        ? () => renderConnectionPanel(panelContainer, edge, { state, name, onInspectPerson: () => {}, doc: mockDoc })
+        : null;
+    },
+    doc: mockDoc,
+  });
+
+  const edgeButtons = findAll(list, n => n.tagName === 'BUTTON' && n.className === 'edge-link');
+  assert.equal(edgeButtons.length, 2);
+  assert.equal(edgeButtons[0].textContent, 'marriage · 1950–1982');
+  assert.match(edgeButtons[0].getAttribute('aria-label'), /marriage · 1950–1982/);
+  assert.equal(edgeButtons[1].textContent, 'child · birth');
+  assert.match(edgeButtons[1].getAttribute('aria-label'), /child · birth/);
+
+  // Relative without a matching chart link (p4 / r-part-from) remains a plain span
+  const spans = findAll(list, n => n.tagName === 'SPAN');
+  assert.equal(spans.length, 1);
+  assert.equal(spans[0].textContent, 'partners · from 1985');
+
+  // Clicking a relationship button opens #connection with that link's records
+  edgeButtons[1].onclick();
+  assert.equal(panelContainer.hidden, false);
+  const panelText = collectText(panelContainer);
+  assert.match(panelText, /Selected connection/);
+  assert.match(panelText, /Birth parent/);
+  assert.match(panelText, /Adoptive parent/);
+});
+
+test('family-map index.html defines edge hit targets, keyboard focus styles, and non-pointer-only hint', () => {
   const html = readFileSync(new URL('../public/family-map/index.html', import.meta.url), 'utf8');
-  assert.match(html, /\.edge:focus-visible\{[^}]*outline:/);
-  assert.match(html, /\.edge\.inspected\{/);
-  assert.match(html, /\.edge\{[^}]*cursor:pointer/);
+  assert.match(html, /\.edge-group\{[^}]*cursor:pointer/);
+  assert.match(html, /\.edge\{[^}]*pointer-events:none/);
+  assert.match(html, /\.edge-hit\{[^}]*stroke:transparent[^}]*stroke-width:24[^}]*pointer-events:stroke/);
+  assert.match(html, /\.edge-hit-target\{[^}]*fill:transparent[^}]*pointer-events:all[^}]*--zoom-k/);
+  assert.match(html, /\.edge-group:focus-visible\{[^}]*outline:/);
+  assert.match(html, /\.edge-group:focus-visible \.edge\{[^}]*stroke-width:4\.5/);
+  assert.match(html, /\.edge-group\.inspected \.edge\{/);
+  assert.match(html, /\.relatives button\{[^}]*min-width:24px[^}]*min-height:25px/);
   assert.match(html, /id="connection"/);
   assert.doesNotMatch(html, /Point to a line/);
   assert.match(html, /keyboard/i);

@@ -1,10 +1,11 @@
 // Browser app: screens, tree canvas, replay/generations player, side panel, live polling.
-import * as d3 from './vendor/d3-7.9.0.esm.min.js';
+import * as d3 from './vendor/d3-custom-7.9.0.esm.min.js';
 import * as T from './tree.js';
 import * as G from './view.js';
-import { familyLayout, layoutKey } from './layout.js';
+import { layoutKey } from './layout.js';
 import { TABLIST_LABEL, TABPANEL_ID, tabId, nextTabIndex } from './tabs.js';
 import { createEdgeRouter } from './edge-router.js';
+import { createLayoutRunner } from './layout-runner.js';
 import { loadThreadComments, resolveRoute, watchFontLoad } from './startup.js';
 import { PAN_DIRECTIONS, panViewport, bindCanvasKeyboard, chevronIcon } from './viewport.js';
 import { announce } from './announce.js';
@@ -234,11 +235,15 @@ function stopTree() {
   quick = null;
   clearInterval(V.pollTimer);
   V.playing = false;
+  V.layoutRunner?.dispose();
   V.edgeRouter?.dispose();
   V = null;
 }
 
-addEventListener('pagehide', () => V?.edgeRouter?.dispose());
+addEventListener('pagehide', () => {
+  V?.layoutRunner?.dispose();
+  V?.edgeRouter?.dispose();
+});
 
 const editor = (person) => T.canEdit(me?.user.id, person);
 
@@ -252,9 +257,12 @@ async function treeScreen(data) {
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null, connect: null,
     comments: new Map(), commentsLoading: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
+    layoutRunner: createLayoutRunner(),
     edgeRouter: createEdgeRouter(),
     counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(), distanceLabels: new Map(),
     renderedThreadListKey: null, renderedComposerKey: null, renderedForm: null,
+    pickerSignature: null, cardSignatures: new Map(), cardTransforms: new Map(),
+    edgeSignatures: new Map(), edgePaths: new Map(), peopleColorPos: null, edgesColorPos: null,
   };
   const cur = V;
   loadComments(selected);
@@ -487,7 +495,9 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
     if (V.layoutCache?.key === key) {
       cached = { state, key, cards, layout: V.layoutCache.layout, pos: V.layoutCache.pos };
     } else {
-      cached = { state, key, cards, ...familyLayout(layoutGraph, cards, d3) };
+      const computed = await V.layoutRunner.compute(token, layoutGraph, cards);
+      if (!computed || !V || token !== V.drawToken) return;
+      cached = { state, key, cards, ...computed };
     }
     V.layoutCache = cached;
   }
@@ -502,11 +512,21 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
   V.cards = cards;
   V.layout = layout;
   V.pos = pos;
-  fill(V.el.find, h('option', { value: '' }, 'Find a person…'), g.people.map((p) => h('option', { value: p.id }, fullName(p.data) || 'Unknown')));
+  V.cardSignatures ||= new Map();
+  V.cardTransforms ||= new Map();
+  V.edgeSignatures ||= new Map();
+  V.edgePaths ||= new Map();
+  const pickerSig = G.personPickerSignature(g.people, (p) => fullName(p.data) || 'Unknown');
+  if (V.pickerSignature !== pickerSig) {
+    V.pickerSignature = pickerSig;
+    fill(V.el.find, h('option', { value: '' }, 'Find a person…'), g.people.map((p) => h('option', { value: p.id }, fullName(p.data) || 'Unknown')));
+  }
   const t = d3.transition().duration(reduceMotion ? 0 : duration).ease(d3.easeCubicInOut);
   const edgePromise = V.edgeRouter.route(token, state, g, pos);
 
   const at = (d) => `translate(${pos.get(d.id).x},${pos.get(d.id).y})`;
+  const enteredPeople = new Set();
+  const toHighlight = [];
   V.el.people.selectAll('g.person').data(g.people, (d) => d.id).join(
     (enter) => enter.append('g').attr('class', 'person').attr('tabindex', 0).attr('role', 'button')
       .attr('transform', (d) => {
@@ -536,28 +556,52 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
         }
         body.transition(t).attr('opacity', 1);
       })
+      .each((d) => {
+        enteredPeople.add(d.id);
+        V.cardTransforms.set(d.id, at(d));
+      })
       .call((s) => s.transition(t).attr('transform', at)),
-    (update) => update.classed('exiting', false).style('pointer-events', null).call((s) => { s.select('.appearance').transition(t).attr('opacity', 1); s.transition(t).attr('transform', at); }),
+    (update) => update.each(function (d) {
+      const targetTransform = at(d);
+      const wasExiting = this.classList.contains('exiting');
+      if (wasExiting || V.cardTransforms.get(d.id) !== targetTransform) {
+        V.cardTransforms.set(d.id, targetTransform);
+        const s = d3.select(this);
+        if (wasExiting) {
+          s.classed('exiting', false).style('pointer-events', null);
+          s.select('.appearance').transition(t).attr('opacity', 1);
+        }
+        s.transition(t).attr('transform', targetTransform);
+      }
+    }),
     (exit) => exit.classed('exiting', true).attr('aria-hidden', 'true').attr('tabindex', -1).style('pointer-events', 'none')
+      .each(function (d) { this._interactive = false; V.cardSignatures.delete(d.id); V.cardTransforms.delete(d.id); })
       .call((s) => { s.select('.appearance').transition(t).attr('opacity', 0); s.transition(t).remove(); }),
   ).each(function (d) {
-    const g = d3.select(this), photo = d.data.photo, card = cards.get(d.id);
-    g.classed('editable', editor(d));
-    g.select('.node').attr('cx', card.width / 2).attr('cy', card.height / 2).attr('r', card.width / 2);
-    g.select('.lock').attr('text-anchor', 'middle').attr('x', card.width / 2).attr('y', card.height - 12).text(d.data.locked ? 'Locked' : '');
-    g.select('.badge').attr('transform', `translate(${card.width * 0.85},${card.height * 0.15})`);
-    for (const [side, x, y] of G.ports(card)) g.select(`.port.${side}`).attr('transform', `translate(${x},${y})`);
-    setBadge(g, d);
-    g.select('image').attr('x', (card.width - PHOTO) / 2).attr('y', card.photoY).attr('href', photo ? `/api/tree/media/${photo}` : null).attr('display', photo ? null : 'none');
-    cardText(g.select('.name'), card.nameLines, card.textX, card.nameY, 20);
-    cardText(g.select('.years'), card.subtitleLines, card.textX, card.subtitleY, 17);
-    g.classed('lit', false);
-    if (highlight.has(d.id)) {
-      void this.getBoundingClientRect(); // restart the expose animation
-      g.classed('lit', true);
+    const photo = d.data.photo, card = cards.get(d.id), editable = editor(d), count = V.counts.get(d.id) || 0;
+    const sig = G.cardRenderSignature({ card, photo, locked: Boolean(d.data.locked), editable, commentCount: count });
+    if (V.cardSignatures.get(d.id) !== sig) {
+      V.cardSignatures.set(d.id, sig);
+      const g = d3.select(this);
+      g.classed('editable', editable);
+      g.select('.node').attr('cx', card.width / 2).attr('cy', card.height / 2).attr('r', card.width / 2);
+      g.select('.lock').attr('text-anchor', 'middle').attr('x', card.width / 2).attr('y', card.height - 12).text(d.data.locked ? 'Locked' : '');
+      g.select('.badge').attr('transform', `translate(${card.width * 0.85},${card.height * 0.15})`);
+      for (const [side, x, y] of G.ports(card)) g.select(`.port.${side}`).attr('transform', `translate(${x},${y})`);
+      setBadge(g, d);
+      g.select('image').attr('x', (card.width - PHOTO) / 2).attr('y', card.photoY).attr('href', photo ? `/api/tree/media/${photo}` : null).attr('display', photo ? null : 'none');
+      cardText(g.select('.name'), card.nameLines, card.textX, card.nameY, 20);
+      cardText(g.select('.years'), card.subtitleLines, card.textX, card.subtitleY, 17);
     }
+    if (this.classList.contains('lit')) this.classList.remove('lit');
+    if (highlight.has(d.id)) toHighlight.push(this);
   });
-  colorPeople(state, visible);
+  if (toHighlight.length) {
+    void toHighlight[0].getBoundingClientRect(); // restart the expose animation with one reflow
+    for (let i = 0; i < toHighlight.length; i++) toHighlight[i].classList.add('lit');
+  }
+  const selectedAtDraw = V.selected;
+  const ctx = colorPeople(state, visible, { enteredPeople });
 
   V.spawn = null;
   renderEmpty(g.people.length);
@@ -567,21 +611,46 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
   const edgeData = await edgePromise;
   if (!V || token !== V.drawToken || !edgeData) return;
   const edgeT = d3.transition().duration(reduceMotion ? 0 : duration).ease(d3.easeCubicInOut);
-  const connections = V.el.edges.selectAll('g.connection').data(edgeData, (d) => d.id).join(
+  const enteredEdges = new Set();
+  V.el.edges.selectAll('g.connection').data(edgeData, (d) => d.id).join(
     (enter) => {
       const group = enter.append('g').attr('class', 'connection').attr('opacity', 0);
       group.append('path').attr('class', 'edge-gap').attr('d', (d) => d.d);
-      group.append('path').attr('class', 'edge').attr('d', (d) => d.d);
+      group.append('path').attr('class', 'edge').attr('d', (d) => d.d)
+        .attr('marker-end', (d) => d.child ? 'url(#child-arrow)' : null)
+        .classed('chosen', (d) => !!d.chosen)
+        .classed('mixed', (d) => !!d.mixed);
+      group.each((d) => {
+        enteredEdges.add(d.id);
+        V.edgeSignatures.set(d.id, G.edgeRenderSignature(d));
+        V.edgePaths.set(d.id, d.d);
+      });
       return group.call((s) => s.transition(edgeT).attr('opacity', 1));
     },
-    (update) => update.classed('exiting', false).call((s) => {
-      s.transition(edgeT).attr('opacity', 1);
-      s.selectAll('path').transition(edgeT).attr('d', (d) => d.d);
+    (update) => update.each(function (d) {
+      const wasExiting = this.classList.contains('exiting');
+      const sig = G.edgeRenderSignature(d);
+      if (!wasExiting && V.edgeSignatures.get(d.id) === sig) return;
+      const prevPath = V.edgePaths.get(d.id);
+      V.edgeSignatures.set(d.id, sig);
+      V.edgePaths.set(d.id, d.d);
+      const s = d3.select(this);
+      if (wasExiting) {
+        s.classed('exiting', false).transition(edgeT).style('opacity', 1).attr('opacity', 1);
+      }
+      if (wasExiting || prevPath !== d.d) {
+        s.selectAll('path').transition(edgeT).attr('d', d.d);
+      }
+      s.select('.edge')
+        .attr('marker-end', d.child ? 'url(#child-arrow)' : null)
+        .classed('chosen', !!d.chosen)
+        .classed('mixed', !!d.mixed);
     }),
-    (exit) => exit.classed('exiting', true).call((s) => s.transition(edgeT).style('opacity', 0).remove()),
+    (exit) => exit.classed('exiting', true)
+      .each((d) => { V.edgeSignatures.delete(d.id); V.edgePaths.delete(d.id); })
+      .call((s) => s.transition(edgeT).style('opacity', 0).remove()),
   );
-  connections.select('.edge').attr('marker-end', (d) => d.child ? 'url(#child-arrow)' : null).classed('chosen', (d) => !!d.chosen).classed('mixed', (d) => !!d.mixed);
-  colorEdges(state, visible);
+  colorEdges(state, visible, V.selected === selectedAtDraw ? ctx : undefined, { enteredEdges });
 }
 
 function computePersonAriaLabel(d, distanceLabel = V?.distanceLabels?.get(d.id)) {
@@ -597,6 +666,8 @@ function computePersonAriaLabel(d, distanceLabel = V?.distanceLabels?.get(d.id))
 function setBadge(g, d) {
   const n = V.counts.get(d.id) || 0;
   const ariaLabel = computePersonAriaLabel(d);
+  const el = g.node?.();
+  if (el) el._ariaLabel = ariaLabel;
   g.attr('aria-label', ariaLabel);
   g.select('title').text(ariaLabel);
   g.select('.badge').attr('display', n ? null : 'none').select('text').text(n > 99 ? '99+' : n || '');
@@ -611,6 +682,7 @@ function countNote(n) {
   V.noteLive.set(n.id, live);
   if (live === was) return;
   V.counts.set(n.target_id, (V.counts.get(n.target_id) || 0) + (live ? 1 : -1));
+  V.cardSignatures?.delete(n.target_id);
   V.el.people.selectAll('g.person:not(.exiting)').filter((d) => d.id === n.target_id).each(function (d) { setBadge(d3.select(this), d); });
 }
 
@@ -730,12 +802,18 @@ function renderEmpty(count) {
     V.mode === 'live' && editor() && h('button', { class: 'btn', onclick: () => openForm({ type: 'add', relation: 'first' }) }, 'Add the first person')));
 }
 
+function directTitle(el) {
+  for (let c = el.firstChild; c; c = c.nextSibling) {
+    if (c.tagName && c.tagName.toLowerCase() === 'title') return c;
+  }
+  return el.querySelector?.('title') || null;
+}
+
 function select(id) {
   V.selected = id;
   V.form = null;
   V.connect = null;
   V.tab = id ? 'person' : 'chat';
-  V.el.people.selectAll('g.person').classed('selected', (d) => d.id === id);
   const shown = shownState();
   colorPeople(shown.state, shown.visible);
   renderPanel();
@@ -750,37 +828,111 @@ function relationContext(state, visible) {
   return { focus, distances, siblings, colors };
 }
 
-function colorEdges(state, visible, ctx = relationContext(state, visible)) {
-  const { focus, distances, siblings, colors } = ctx;
-  const highlighted = (d) => d.people.includes(focus) || d.refs.some((id) => siblings.edges.has(id));
-  const connections = V.el.edges.selectAll('.connection:not(.exiting)').classed('highlighted', highlighted);
-  connections.select('.edge').classed('highlighted', highlighted)
-    .style('filter', (d) => highlighted(d) ? 'none' : G.distanceFilter(Math.max(distances.get(d.a) ?? Infinity, distances.get(d.b) ?? Infinity), Boolean(focus)))
-    .style('--edge-color', (d) => G.colorCss([0, 1, 2].map((axis) => ((colors.get(d.a) || [0.8, 0, 0])[axis] + (colors.get(d.b) || [0.8, 0, 0])[axis]) / 2)));
-  connections.filter(highlighted).raise();
+function eachLiveChild(selection, selector, fn) {
+  const parent = selection.node?.();
+  if (parent && parent.children) {
+    const kids = parent.children;
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      const d = el.__data__;
+      if (d && !el.classList.contains('exiting')) fn.call(el, d);
+    }
+    return;
+  }
+  selection.selectAll(selector).each(fn);
 }
 
-function colorPeople(state, visible) {
+function colorEdges(state, visible, ctx = relationContext(state, visible), { enteredEdges } = {}) {
+  const { focus, distances, siblings, colors } = ctx;
+  const focused = Boolean(focus);
+  const writeAllColors = V.edgesColorPos !== V.pos;
+  const toRaise = [];
+  eachLiveChild(V.el.edges, '.connection:not(.exiting)', function (d) {
+    const isHighlighted = d.people.includes(focus) || d.refs.some((id) => siblings.edges.has(id));
+    const edgeEl = this._edgeEl || (this._edgeEl = this.querySelector('.edge'));
+    if (this._highlighted !== isHighlighted) {
+      this._highlighted = isHighlighted;
+      this.classList.toggle('highlighted', isHighlighted);
+      if (edgeEl) edgeEl.classList.toggle('highlighted', isHighlighted);
+    }
+    if (edgeEl) {
+      const nextFilter = isHighlighted ? 'none' : G.distanceFilter(Math.max(distances.get(d.a) ?? Infinity, distances.get(d.b) ?? Infinity), focused);
+      if (this._edgeFilter !== nextFilter) {
+        this._edgeFilter = nextFilter;
+        edgeEl.style.filter = nextFilter;
+      }
+      const endpoints = `${d.a}\0${d.b}`;
+      if (writeAllColors || enteredEdges?.has(d.id) || this._edgeEndpoints !== endpoints) {
+        this._edgeEndpoints = endpoints;
+        const ca = colors.get(d.a) || [0.8, 0, 0];
+        const cb = colors.get(d.b) || [0.8, 0, 0];
+        edgeEl.style.setProperty('--edge-color', G.colorCss([(ca[0] + cb[0]) / 2, (ca[1] + cb[1]) / 2, (ca[2] + cb[2]) / 2]));
+      }
+    }
+    if (isHighlighted) toRaise.push(this);
+  });
+  if (writeAllColors) V.edgesColorPos = V.pos;
+  for (let i = 0; i < toRaise.length; i++) {
+    const el = toRaise[i];
+    if (el.parentNode) el.parentNode.appendChild(el);
+  }
+}
+
+function colorPeople(state, visible, { enteredPeople } = {}) {
   const ctx = relationContext(state, visible);
   const { focus, distances, siblings, colors } = ctx;
-  const filter = (id) => G.distanceFilter(distances.get(id), Boolean(focus));
+  const focused = Boolean(focus);
   const from = nameOf(state.entities.get(focus));
+  const writeAllColors = V.peopleColorPos !== V.pos;
   V.distanceLabels = new Map();
-  V.el.people.selectAll('g.person:not(.exiting)').each(function (d) {
+  eachLiveChild(V.el.people, 'g.person:not(.exiting)', function (d) {
     const distance = distances.get(d.id);
     const label = focus ? (distance == null ? `No recorded path to ${from}` : `${distance} relationship links from ${from}`) : 'Select this person to focus the tree';
     V.distanceLabels.set(d.id, label);
     const ariaLabel = computePersonAriaLabel(d, label);
-    const g = d3.select(this);
-    g.classed('selected', d.id === focus).classed('sibling', siblings.people.has(d.id))
-      .style('--relation-color', G.colorCss(colors.get(d.id)))
-      .attr('data-distance', distance).attr('tabindex', 0).attr('aria-hidden', null);
-    g.select('.node').style('filter', siblings.people.has(d.id) ? 'none' : filter(d.id));
-    g.attr('aria-label', ariaLabel);
-    g.select('title').text(ariaLabel);
+    const isSelected = d.id === focus;
+    const isSibling = siblings.people.has(d.id);
+    if (this._selected !== isSelected) {
+      this._selected = isSelected;
+      this.classList.toggle('selected', isSelected);
+    }
+    if (this._sibling !== isSibling) {
+      this._sibling = isSibling;
+      this.classList.toggle('sibling', isSibling);
+    }
+    if (writeAllColors || enteredPeople?.has(d.id)) {
+      this.style.setProperty('--relation-color', G.colorCss(colors.get(d.id)));
+    }
+    const distVal = distance == null ? null : String(distance);
+    if (this._distance !== distVal) {
+      this._distance = distVal;
+      if (distVal == null) this.removeAttribute('data-distance');
+      else this.setAttribute('data-distance', distVal);
+    }
+    if (!this._interactive) {
+      this._interactive = true;
+      this.setAttribute('tabindex', '0');
+      this.removeAttribute('aria-hidden');
+    }
+    const nodeEl = this._nodeEl || (this._nodeEl = this.querySelector('.node'));
+    if (nodeEl) {
+      const nextFilter = isSibling ? 'none' : G.distanceFilter(distance, focused);
+      if (this._nodeFilter !== nextFilter) {
+        this._nodeFilter = nextFilter;
+        nodeEl.style.filter = nextFilter;
+      }
+    }
+    if (this._ariaLabel !== ariaLabel) {
+      this._ariaLabel = ariaLabel;
+      this.setAttribute('aria-label', ariaLabel);
+      const titleEl = this._titleEl || (this._titleEl = directTitle(this));
+      if (titleEl) titleEl.textContent = ariaLabel;
+    }
   });
+  if (writeAllColors) V.peopleColorPos = V.pos;
   colorEdges(state, visible, ctx);
   V.el.overview.disabled = !focus;
+  return ctx;
 }
 
 async function toggleLock(person) {
@@ -1336,8 +1488,7 @@ function renderThreadList(targetId, list) {
     V.renderedThreadListKey = key;
     V.el.threadList.replaceChildren();
   }
-  const live = list.filter((n) => !n.deleted_at);
-  const top = live.filter((n) => !n.parent_id || !live.some((x) => x.id === n.parent_id));
+  const { top, repliesByParent } = G.groupThreadComments(list);
   if (!top.length) {
     fill(V.el.threadList, h('p', { class: 'hint' }, 'No comments yet.'));
     return;
@@ -1365,7 +1516,7 @@ function renderThreadList(targetId, list) {
       li._repliesUl = repliesUl;
       ul.append(li);
     }
-    const replies = live.filter((x) => x.parent_id === n.id);
+    const replies = repliesByParent.get(n.id) || [];
     const repliesUl = li._repliesUl;
     repliesUl.hidden = replies.length === 0;
     const replyIds = new Set(replies.map((r) => r.id));

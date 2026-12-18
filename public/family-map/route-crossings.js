@@ -75,15 +75,15 @@ function improveLink(link,traceIndex,nodes,target,nodeIndex) {
   return best;
 }
 
-export function reduceCrossings(links,nodes,positions) {
+export function reduceCrossings(links,nodes,positions,nodeIndex=null) {
   if(!nodes.some(p=>p.free))return;
-  const nodeIndex=createNodeIndex(nodes);
+  const index=nodeIndex||createNodeIndex(nodes);
   const traces=links.map(link=>traceLink(link,16));
   const traceIndex=createTraceIndex(traces);
   for(let round=0;round<2;round++)for(let i=0;i<links.length;i++){
     const link=links[i],target=positions.get(link.target);
     if(!link.junction)continue;
-    const best=improveLink(traces[i],traceIndex,nodes,target,nodeIndex);
+    const best=improveLink(traces[i],traceIndex,nodes,target,index);
     if(best!==traces[i]){
       traces[i]=best;
       traceIndex.update(i,best);
