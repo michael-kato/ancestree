@@ -146,7 +146,7 @@ async function route() {
     me = next.me;
     if (next.screen === 'login') return loginScreen();
     if (next.screen === 'name') return nameScreen();
-    return treeScreen(next.data);
+    return treeScreen(next.data, next.countsData);
   } catch (e) {
     frontScreen(h('div', { class: 'sheet' }, h('h2', {}, 'That didn’t work'), h('p', {}, e.message), h('a', { href: '/', class: 'btn', onclick: (ev) => { ev.preventDefault(); go('/'); } }, 'Go to the tree')));
   }
@@ -240,18 +240,23 @@ addEventListener('pagehide', () => V?.edgeRouter?.dispose());
 
 const editor = (person) => T.canEdit(me?.user.id, person);
 
-async function treeScreen(data) {
-  data ||= await api('/tree');
-  const state = T.fromRows(data.tree.seq, data.entities), selected = G.defaultFocus(state);
+async function treeScreen(treeData, countsData) {
+  if (!treeData || !countsData) {
+    [treeData, countsData] = await Promise.all([
+      treeData || api('/tree'),
+      countsData || api('/tree/comment-counts'),
+    ]);
+  }
+  const state = T.fromRows(treeData.tree.seq, treeData.entities), selected = G.defaultFocus(state);
   V = {
-    tree: data.tree,
-    state, cursor: data.tree.seq, commentCursor: data.tree.comment_seq ?? data.tree.seq,
+    tree: treeData.tree,
+    state, cursor: treeData.tree.seq, commentCursor: countsData.tree.comment_seq ?? 0,
     replayer: null, logLoading: null,
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null, connect: null,
     comments: new Map(), commentsLoading: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
     edgeRouter: createEdgeRouter(),
-    counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(), distanceLabels: new Map(),
+    counts: new Map(Object.entries(countsData.comment_counts || {})), loadedAt: countsData.now, noteLive: new Map(), distanceLabels: new Map(),
     renderedThreadListKey: null, renderedComposerKey: null, renderedForm: null,
   };
   const cur = V;

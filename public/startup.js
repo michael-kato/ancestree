@@ -32,17 +32,23 @@ export async function resolveRoute({ pathname, searchParams, hash = '', api }) {
     const me = await getMe();
     if (!me) return { screen: 'login', me: null };
     if (!me.user.name) return { screen: 'name', me };
-    return { screen: 'tree', me, data: await api('/tree') };
+    const [data, countsData] = await Promise.all([api('/tree'), api('/tree/comment-counts')]);
+    return { screen: 'tree', me, data, countsData };
   }
   const meReq = getMe();
   const treeReq = api('/tree').then(
     (data) => ({ ok: true, data }),
     (error) => ({ ok: false, error }),
   );
-  const [me, treeResult] = await Promise.all([meReq, treeReq]);
+  const countsReq = api('/tree/comment-counts').then(
+    (data) => ({ ok: true, data }),
+    (error) => ({ ok: false, error }),
+  );
+  const [me, treeResult, countsResult] = await Promise.all([meReq, treeReq, countsReq]);
   if (me && !me.user.name) return { screen: 'name', me };
   if (!treeResult.ok) throw treeResult.error;
-  return { screen: 'tree', me, data: treeResult.data };
+  if (!countsResult.ok) throw countsResult.error;
+  return { screen: 'tree', me, data: treeResult.data, countsData: countsResult.data };
 }
 
 export function loadThreadComments({ comments, pending, targetId, api, onLoaded, onError }) {

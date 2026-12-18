@@ -29,6 +29,13 @@ export function setUserName(db, userId, name) {
   return db.prepare('UPDATE users SET name = ? WHERE id = ?').bind(name, userId).run();
 }
 
+export function renameUser(db, userId, name, treeId) {
+  return db.batch([
+    db.prepare('UPDATE users SET name = ? WHERE id = ?').bind(name, userId),
+    bumpCommentSeq(db, treeId),
+  ]);
+}
+
 export function addSession(db, tokenHash, userId, expiresAt) {
   return db.prepare('INSERT INTO session (token_hash, user_id, expires_at) VALUES (?, ?, ?)').bind(tokenHash, userId, expiresAt).run();
 }

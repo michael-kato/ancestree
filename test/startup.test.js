@@ -9,31 +9,37 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-test('resolveRoute starts /api/me and /api/tree concurrently on /', async () => {
+test('resolveRoute starts /api/me, /api/tree, and /api/tree/comment-counts concurrently on /', async () => {
   const calls = [];
   const meReq = deferred();
   const treeReq = deferred();
+  const countsReq = deferred();
   const api = (path) => {
     calls.push(path);
     if (path === '/me') return meReq.promise;
     if (path === '/tree') return treeReq.promise;
+    if (path === '/tree/comment-counts') return countsReq.promise;
     throw new Error(`Unexpected path: ${path}`);
   };
 
   const routePromise = resolveRoute({ pathname: '/', searchParams: new URLSearchParams(), api });
-  // Both requests must be initiated before either resolves.
-  assert.deepEqual(calls, ['/me', '/tree']);
+  // All three requests must be initiated before any resolves.
+  assert.deepEqual(calls, ['/me', '/tree', '/tree/comment-counts']);
 
-  treeReq.resolve({ tree: { seq: 1 }, entities: [], comment_counts: {}, now: 1 });
+  treeReq.resolve({ tree: { id: 'human', seq: 1 }, entities: [], now: 1 });
+  countsReq.resolve({ tree: { id: 'human', comment_seq: 4 }, comment_counts: { p1: 2 }, now: 2 });
   meReq.reject(Object.assign(new Error('Sign in first'), { status: 401 }));
 
   const result = await routePromise;
   assert.equal(result.screen, 'tree');
   assert.equal(result.me, null);
   assert.equal(result.data.tree.seq, 1);
+  assert.equal(result.countsData.tree.comment_seq, 4);
+  assert.deepEqual(result.countsData.comment_counts, { p1: 2 });
+  assert.equal(result.countsData.now, 2);
 });
 
-test('resolveRoute preserves /signin without eager /api/tree calls', async () => {
+test('resolveRoute preserves /signin without eager /api/tree calls and fetches tree + counts in parallel when signed in', async () => {
   const calls = [];
   const api = async (path) => {
     calls.push(path);
@@ -44,6 +50,26 @@ test('resolveRoute preserves /signin without eager /api/tree calls', async () =>
   const result = await resolveRoute({ pathname: '/signin', searchParams: new URLSearchParams(), api });
   assert.deepEqual(calls, ['/me']);
   assert.deepEqual(result, { screen: 'login', me: null });
+
+  const signedInCalls = [];
+  const treeReq = deferred();
+  const countsReq = deferred();
+  const signedInApi = (path) => {
+    signedInCalls.push(path);
+    if (path === '/me') return Promise.resolve({ user: { id: 'u1', name: 'Alice' } });
+    if (path === '/tree') return treeReq.promise;
+    if (path === '/tree/comment-counts') return countsReq.promise;
+    throw new Error(`Unexpected path: ${path}`);
+  };
+  const signedInPromise = resolveRoute({ pathname: '/signin', searchParams: new URLSearchParams(), api: signedInApi });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(signedInCalls, ['/me', '/tree', '/tree/comment-counts']);
+  treeReq.resolve({ tree: { id: 'human', seq: 3 }, entities: [], now: 10 });
+  countsReq.resolve({ tree: { id: 'human', comment_seq: 5 }, comment_counts: {}, now: 11 });
+  const signedInResult = await signedInPromise;
+  assert.equal(signedInResult.screen, 'tree');
+  assert.equal(signedInResult.data.tree.seq, 3);
+  assert.equal(signedInResult.countsData.tree.comment_seq, 5);
 });
 
 test('resolveRoute keeps /auth token verification sequential', async () => {
@@ -74,12 +100,13 @@ test('resolveRoute routes nameless authenticated users to nameScreen without fla
   const api = async (path) => {
     calls.push(path);
     if (path === '/me') return { user: { id: 'u1', name: '' } };
-    if (path === '/tree') return { tree: { seq: 1 }, entities: [], comment_counts: {}, now: 1 };
+    if (path === '/tree') return { tree: { id: 'human', seq: 1 }, entities: [], now: 1 };
+    if (path === '/tree/comment-counts') return { tree: { id: 'human', comment_seq: 0 }, comment_counts: {}, now: 1 };
     throw new Error(`Unexpected path: ${path}`);
   };
 
   const result = await resolveRoute({ pathname: '/', searchParams: new URLSearchParams(), api });
-  assert.deepEqual(calls, ['/me', '/tree']);
+  assert.deepEqual(calls, ['/me', '/tree', '/tree/comment-counts']);
   assert.equal(result.screen, 'name');
   assert.equal(result.me.user.id, 'u1');
 });
@@ -87,7 +114,9 @@ test('resolveRoute routes nameless authenticated users to nameScreen without fla
 test('resolveRoute rejects non-401 /api/me errors to the error sheet', async () => {
   const api = async (path) => {
     if (path === '/me') throw Object.assign(new Error('Server down'), { status: 503 });
-    return { tree: { seq: 1 }, entities: [], comment_counts: {}, now: 1 };
+    if (path === '/tree') return { tree: { id: 'human', seq: 1 }, entities: [], now: 1 };
+    if (path === '/tree/comment-counts') return { tree: { id: 'human', comment_seq: 0 }, comment_counts: {}, now: 1 };
+    throw new Error(`Unexpected path: ${path}`);
   };
 
   await assert.rejects(
@@ -174,6 +203,7 @@ test('HTML entry points preload /api/tree and core modules and JS files use vend
   const mapJs = fs.readFileSync(new URL('../public/family-map/map.js', import.meta.url), 'utf8');
 
   assert.ok(homeHtml.includes('<link rel="preload" as="fetch" href="/api/tree" crossorigin="anonymous">'), 'public/index.html should preload /api/tree');
+  assert.ok(homeHtml.includes('<link rel="preload" as="fetch" href="/api/tree/comment-counts" crossorigin="anonymous">'), 'public/index.html should preload /api/tree/comment-counts');
   assert.ok(mapHtml.includes('<link rel="preload" as="fetch" href="/api/tree?view=map" crossorigin="anonymous">'), 'public/family-map/index.html should preload /api/tree?view=map');
 
   for (const href of ['/vendor/d3-7.9.0.esm.min.js', '/tree.js', '/view.js', '/layout.js']) {

@@ -120,6 +120,10 @@ test('comment writes advance comment_seq without touching tree.seq', async () =>
   assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 0, comment_seq: 2 });
   await S.deleteComment(db, 'human', 'c1', 3);
   assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 0, comment_seq: 3 });
+  await S.renameUser(db, 'alice', 'Alice Updated', 'human');
+  assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 0, comment_seq: 4 });
+  const row = await db.prepare('SELECT name FROM users WHERE id = ?').bind('alice').first();
+  assert.equal(row.name, 'Alice Updated');
 });
 
 test('liveEntitiesRaw omits deleted rows, keeps raw JSON data, and optionally strips person notes', async () => {
