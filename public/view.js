@@ -457,3 +457,66 @@ export function connectionPaths(state, graph, pos) {
   const grid = buildObstacleGrid(graph, pos);
   return graph.unions.flatMap((union, index) => unionPaths(union, index, pos, grid, linkIndex));
 }
+
+export function personPickerSignature(people, labelOf) {
+  let out = String(people.length);
+  for (let i = 0; i < people.length; i++) {
+    const p = people[i];
+    const id = String(p.id);
+    const label = String(labelOf(p));
+    out += `\0${id.length}:${id}\0${label.length}:${label}`;
+  }
+  return out;
+}
+
+export function cardRenderSignature({ card, photo = '', locked = false, editable = false, commentCount = 0 }) {
+  return [
+    card.width,
+    card.height,
+    card.textX,
+    card.nameY,
+    card.subtitleY,
+    card.photoY,
+    photo || '',
+    locked ? 1 : 0,
+    editable ? 1 : 0,
+    commentCount || 0,
+    card.nameLines.length,
+    ...card.nameLines,
+    card.subtitleLines.length,
+    ...card.subtitleLines,
+  ].join('\0');
+}
+
+export function edgeRenderSignature(edge) {
+  return `${edge.d}\0${edge.child ? 1 : 0}\0${edge.chosen ? 1 : 0}\0${edge.mixed ? 1 : 0}`;
+}
+
+export function groupThreadComments(list) {
+  const live = [];
+  const liveIds = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i];
+    if (!n.deleted_at) {
+      live.push(n);
+      liveIds.add(n.id);
+    }
+  }
+  const top = [];
+  const repliesByParent = new Map();
+  for (let i = 0; i < live.length; i++) {
+    const n = live[i];
+    if (!n.parent_id || !liveIds.has(n.parent_id)) {
+      top.push(n);
+    } else {
+      let bucket = repliesByParent.get(n.parent_id);
+      if (!bucket) {
+        bucket = [];
+        repliesByParent.set(n.parent_id, bucket);
+      }
+      bucket.push(n);
+    }
+  }
+  return { top, repliesByParent };
+}
+
