@@ -7,6 +7,7 @@ import { TABLIST_LABEL, TABPANEL_ID, tabId, nextTabIndex } from './tabs.js';
 import { createEdgeRouter } from './edge-router.js';
 import { loadThreadComments, resolveRoute, watchFontLoad } from './startup.js';
 import { PAN_DIRECTIONS, panViewport, bindCanvasKeyboard, chevronIcon } from './viewport.js';
+import { announce } from './announce.js';
 
 const PHOTO = 40;
 const PORTS = ['top', 'bottom', 'left', 'right'];
@@ -52,6 +53,7 @@ function toast(msg, kind = '') {
   el.textContent = msg;
   el.className = 'toast ' + kind;
   el.hidden = false;
+  announce(msg, { politeness: kind === 'error' ? 'assertive' : 'polite' });
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (el.hidden = true), kind === 'error' ? 7000 : 3500);
 }
@@ -290,7 +292,7 @@ function buildWorkspace() {
     const wasPlaying = V.playing;
     V.playing = false;
     if (wasPlaying) syncPlayButton();
-    seek(current() - 1);
+    seek(current() - 1, 600, { announce: true });
   });
   V.el.playBtn = playerBtn('Play', ICON_PLAY, togglePlay, 'play');
   V.el.playIconPath = V.el.playBtn.querySelector('path');
@@ -298,7 +300,7 @@ function buildWorkspace() {
     const wasPlaying = V.playing;
     V.playing = false;
     if (wasPlaying) syncPlayButton();
-    seek(current() + 1);
+    seek(current() + 1, 600, { announce: true });
   });
   V.el.range = h('input', {
     type: 'range', min: 0, max: 0, value: 0, step: 1, 'aria-label': 'Edit step',
@@ -308,10 +310,18 @@ function buildWorkspace() {
       if (wasPlaying) syncPlayButton();
       seek(Number(ev.target.value), 250);
     },
+    onchange: (ev) => {
+      const wasPlaying = V.playing;
+      V.playing = false;
+      if (wasPlaying) syncPlayButton();
+      const target = Number(ev.target.value);
+      if (target !== current()) seek(target, 250, { announce: true });
+      else announceCaption();
+    },
   });
   V.el.speed = h('select', { 'aria-label': 'Speed', onchange: (ev) => (V.speed = Number(ev.target.value)) },
     [1, 2, 4, 8, 16].map((s) => h('option', { value: s, selected: s === V.speed }, `${s}×`)));
-  V.el.caption = h('div', { class: 'caption', 'aria-live': 'polite' });
+  V.el.caption = h('div', { class: 'caption' });
   V.el.player = h('div', { class: 'player', hidden: true },
     h('div', { class: 'controls' }, V.el.stepBackBtn, V.el.playBtn, V.el.stepForwardBtn),
     V.el.range,
@@ -813,7 +823,7 @@ async function setMode(mode) {
     V.yearRange = ys.length ? [Math.min(...ys) - 1, Math.max(new Date().getFullYear(), Math.max(...ys))] : null;
     V.year = V.yearRange ? V.yearRange[1] : null;
   }
-  renderPlayer();
+  renderPlayer({ announceCaption: mode !== 'live' });
   if (V.tab === 'person') renderPanel();
   draw({ fit: true });
 }
@@ -836,7 +846,7 @@ function syncPlayButton() {
   V.el.playIconPath.setAttribute('d', V.playing ? ICON_PAUSE : ICON_PLAY);
 }
 
-function renderPlayer() {
+function renderPlayer({ announceCaption: shouldAnnounce = false } = {}) {
   const p = V.el.player;
   if (V.mode === 'live') { p.hidden = true; return; }
   p.hidden = false;
@@ -847,7 +857,7 @@ function renderPlayer() {
   V.el.range.setAttribute('aria-label', V.mode === 'replay' ? 'Edit step' : 'Year');
   V.el.speed.value = String(V.speed);
   syncPlayButton();
-  renderCaption();
+  renderCaption({ announce: shouldAnnounce });
 }
 
 function svgIcon(d) {
@@ -861,26 +871,57 @@ function svgIcon(d) {
 
 const current = () => (V.mode === 'replay' ? V.frame : V.year);
 
-function renderCaption() {
+function captionText() {
+  if (V.mode === 'generations') {
+    if (!V.yearRange) return 'Add birth years to people to play the timelapse.';
+    const shown = [...V.years.values()].filter((y) => y != null && y <= V.year).length;
+    const unknown = [...V.years.values()].filter((y) => y == null).length;
+    const parts = [`${V.year}`, `${shown} ${shown === 1 ? 'person' : 'people'} born by then`];
+    if (unknown > 0) parts.push(`${unknown} without a birth year or close relative with one aren’t shown`);
+    return parts.join(', ');
+  }
+  const n = V.replayer.length;
+  if (V.frame === 0) return `0 of ${n}, Before the first edit`;
+  const cs = V.replayer.log[V.frame - 1];
+  return `${V.frame} of ${n}, ${cs.user_name || 'Someone'}: ${cs.message}, ${when.format(cs.created_at)}`;
+}
+
+function announceCaption() {
+  if (!V || V.mode === 'live') return;
+  const text = captionText();
+  if (text) announce(text, { politeness: 'polite' });
+}
+
+function renderCaption({ announce: shouldAnnounce = false } = {}) {
   const c = V.el.caption;
   if (!c) return;
   if (V.mode === 'generations') {
-    if (!V.yearRange) { fill(c, h('span', { class: 'what' }, 'Add birth years to people to play the timelapse.')); return; }
+    if (!V.yearRange) {
+      fill(c, h('span', { class: 'what' }, 'Add birth years to people to play the timelapse.'));
+      if (shouldAnnounce) announceCaption();
+      return;
+    }
     const shown = [...V.years.values()].filter((y) => y != null && y <= V.year).length;
     const unknown = [...V.years.values()].filter((y) => y == null).length;
     fill(c, h('span', { class: 'big' }, V.year),
       h('span', { class: 'what' }, `${shown} ${shown === 1 ? 'person' : 'people'} born by then`),
       unknown > 0 && h('span', { class: 'when' }, `${unknown} without a birth year or close relative with one aren’t shown`));
+    if (shouldAnnounce) announceCaption();
     return;
   }
   const n = V.replayer.length;
-  if (V.frame === 0) { fill(c, h('span', { class: 'big' }, `0 of ${n}`), h('span', { class: 'what' }, 'Before the first edit')); return; }
+  if (V.frame === 0) {
+    fill(c, h('span', { class: 'big' }, `0 of ${n}`), h('span', { class: 'what' }, 'Before the first edit'));
+    if (shouldAnnounce) announceCaption();
+    return;
+  }
   const cs = V.replayer.log[V.frame - 1];
   fill(c,
     h('span', { class: 'big' }, `${V.frame} of ${n}`),
     h('span', { class: 'what' }, h('strong', {}, cs.user_name || 'Someone'), ': ', cs.message),
     h('time', { class: 'when', datetime: new Date(cs.created_at).toISOString() }, when.format(cs.created_at)),
     editor() && V.frame < n && h('span', { class: 'restore' }, h('button', { class: 'btn small', onclick: restoreToFrame }, 'Restore tree to this step')));
+  if (shouldAnnounce) announceCaption();
 }
 
 function touched(cs, state) {
@@ -892,7 +933,7 @@ function touched(cs, state) {
   return ids;
 }
 
-async function seek(value, duration = 600) {
+async function seek(value, duration = 600, { announce: shouldAnnounce = false } = {}) {
   const [min, max] = playerRange();
   const v = Math.max(min, Math.min(max, value));
   let highlight = new Set();
@@ -908,12 +949,12 @@ async function seek(value, duration = 600) {
     if (v > prev) for (const [id, y] of V.years) if (y != null && y > prev && y <= v) highlight.add(id);
   }
   if (V.el.range) V.el.range.value = v;
-  renderCaption();
+  renderCaption({ announce: shouldAnnounce });
   await draw({ highlight, duration, state });
 }
 
 async function togglePlay() {
-  if (V.playing) { V.playing = false; renderPlayer(); return; }
+  if (V.playing) { V.playing = false; renderPlayer({ announceCaption: true }); return; }
   const [min, max] = playerRange();
   if (current() >= max) await seek(min, 300);
   V.playing = true;
@@ -924,7 +965,7 @@ async function togglePlay() {
     // Pace by the clock, not the animation, so reduced motion still steps at the chosen speed.
     await Promise.all([seek(current() + 1, ms * 0.8), sleep(ms)]);
   }
-  if (cur === V) { V.playing = false; renderPlayer(); }
+  if (cur === V && V.playing) { V.playing = false; renderPlayer({ announceCaption: true }); }
 }
 
 const currentStateWithHistory = () => (V.replayer ? T.mergeState(V.replayer.at(V.replayer.length), V.state) : V.state);
@@ -1458,7 +1499,7 @@ function renderHistory() {
       h('p', {}, cs.message),
       h('p', { class: 'meta' }, `${cs.user_name || 'Someone'}, ${when.format(cs.created_at)}`),
       h('div', { class: 'row' },
-        h('button', { class: 'link', onclick: async () => { await setMode('replay'); seek(i, 300); } }, 'Show in Edits'),
+        h('button', { class: 'link', onclick: async () => { await setMode('replay'); seek(i, 300, { announce: true }); } }, 'Show in Edits'),
         editor() && h('button', { class: 'link', onclick: () => undo(i) }, 'Undo'))));
   }
   fill(V.el.historyPanel, h('section', { class: 'section' }, h('h2', {}, 'History'), h('p', { class: 'hint' }, `${log.length} edits. Undo adds a new edit, so nothing is ever lost.`), h('ul', { class: 'history' }, items)));
@@ -1603,7 +1644,7 @@ function formView() {
     : `Add a ${f.relation} for ${nameOf(subject)}`;
   const submitLabel = f.type === 'edit' ? 'Save changes' : 'Add to tree';
   const nameErrorId = 'person-name-error';
-  const nameError = h('p', { id: nameErrorId, class: 'error', role: 'alert', hidden: true });
+  const nameError = h('p', { id: nameErrorId, class: 'error', hidden: true });
   const nameFields = ['given', 'surname', 'nickname'];
   const clearNameError = () => {
     if (nameError.hidden) return;
@@ -1617,6 +1658,7 @@ function formView() {
   const showNameError = (msg) => {
     nameError.textContent = msg;
     nameError.hidden = false;
+    announce(msg, { politeness: 'assertive' });
     for (const k of nameFields) {
       form.elements[k].setAttribute('aria-invalid', 'true');
       form.elements[k].setAttribute('aria-describedby', nameErrorId);

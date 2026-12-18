@@ -5,6 +5,7 @@ import {readMapSettings,mapSettingsUrl} from './settings.js';
 import {describeRecord as formatRecord,bindEdgeAccessibility,renderConnectionPanel,renderRelativesList} from './records.js';
 import {watchFontLoad} from '../startup.js';
 import {panViewport,bindCanvasKeyboard,prefersReducedMotion} from '../viewport.js';
+import {announce} from '../announce.js';
 const snapshot=await fetch('/api/tree?view=map').then(response=>{
  if(!response.ok)throw new Error('The tree request failed.');
  return response.json();
@@ -98,7 +99,7 @@ function draw(){
  const nextSelected=chart.nodes.some(n=>n.id===selected)?selected:rootSelect.value;
  inspect(nextSelected);
  const matchingEdge=prevEdgeId&&nextSelected===prevSelected?chart.links.find(e=>e.id===prevEdgeId):null;
- if(matchingEdge)inspectEdge(matchingEdge);
+ if(matchingEdge)inspectEdge(matchingEdge,{silent:true});
  fit();
 }
 function clearInspectedEdge(){
@@ -106,10 +107,10 @@ function clearInspectedEdge(){
  edges.selectAll('path').classed('inspected',false).attr('aria-pressed','false');
  renderConnectionPanel(el('connection'),null,{state,name,onInspectPerson:inspect});
 }
-function inspectEdge(edge){
+function inspectEdge(edge,{silent=false}={}){
  inspectedEdge=edge.id;
  edges.selectAll('path').classed('inspected',e=>e.id===edge.id).attr('aria-pressed',e=>e.id===edge.id?'true':'false');
- renderConnectionPanel(el('connection'),edge,{state,name,onInspectPerson:inspect});
+ renderConnectionPanel(el('connection'),edge,{state,name,onInspectPerson:inspect,announce:silent?null:announce});
 }
 function textLines(text,lines,y,step){
  text.attr('y',y).selectAll('tspan').data(lines).join('tspan').attr('x',0).attr('dy',(_,i)=>i?step:0).text(line=>line);
