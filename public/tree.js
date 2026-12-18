@@ -217,25 +217,115 @@ function checkPersonAccess(cur, data, userId) {
   }
 }
 
+const csrCache = new WeakMap();
+
+function csrGraph(entities) {
+  const cached = csrCache.get(entities);
+  if (cached) return cached;
+  const idToIdx = new Map();
+  const idxToId = [];
+  let parentEdgeBound = 0;
+  let partnerEdgeBound = 0;
+  for (const e of entities.values()) {
+    if (!isLive(e)) continue;
+    if (e.kind === 'person') {
+      idToIdx.set(e.id, idxToId.length);
+      idxToId.push(e.id);
+    } else if (e.kind === 'parent') {
+      parentEdgeBound++;
+    } else if (e.kind === 'partner') {
+      partnerEdgeBound++;
+    }
+  }
+  const n = idxToId.length;
+  const parentCursor = new Int32Array(n);
+  const childCursor = new Int32Array(n);
+  const partnerCursor = new Int32Array(n);
+  const parentEdges = new Int32Array(parentEdgeBound * 2);
+  const partnerEdges = new Int32Array(partnerEdgeBound * 2);
+  let peLen = 0;
+  let meLen = 0;
+  for (const e of entities.values()) {
+    if (!isLive(e)) continue;
+    if (e.kind === 'parent') {
+      const p = idToIdx.get(e.data.parent);
+      if (p === undefined) continue;
+      const c = idToIdx.get(e.data.child);
+      if (c === undefined) continue;
+      parentEdges[peLen++] = p;
+      parentEdges[peLen++] = c;
+      parentCursor[c]++;
+      childCursor[p]++;
+    } else if (e.kind === 'partner') {
+      const a = idToIdx.get(e.data.a);
+      if (a === undefined) continue;
+      const b = idToIdx.get(e.data.b);
+      if (b === undefined) continue;
+      partnerEdges[meLen++] = a;
+      partnerEdges[meLen++] = b;
+      partnerCursor[a]++;
+      partnerCursor[b]++;
+    }
+  }
+  const offsets = new Int32Array(n + 1);
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    offsets[i] = total;
+    const pc = parentCursor[i];
+    const cc = childCursor[i];
+    const mc = partnerCursor[i];
+    parentCursor[i] = total;
+    childCursor[i] = total + pc;
+    partnerCursor[i] = total + pc + cc;
+    total += pc + cc + mc;
+  }
+  offsets[n] = total;
+  const neighbors = new Int32Array(total);
+  for (let i = 0; i < peLen; i += 2) {
+    const p = parentEdges[i];
+    const c = parentEdges[i + 1];
+    neighbors[parentCursor[c]++] = p;
+    neighbors[childCursor[p]++] = c;
+  }
+  for (let i = 0; i < meLen; i += 2) {
+    const a = partnerEdges[i];
+    const b = partnerEdges[i + 1];
+    neighbors[partnerCursor[a]++] = b;
+    neighbors[partnerCursor[b]++] = a;
+  }
+  const graph = { idToIdx, idxToId, offsets, neighbors };
+  csrCache.set(entities, graph);
+  return graph;
+}
+
 export function relationshipDistances(state, focus) {
   const distances = new Map();
   const person = state.entities.get(focus);
   if (!isLive(person) || person.kind !== 'person') return distances;
-  const { parents, children, partners } = relatives(state);
-  const groups = [parents, children, partners];
-  const queue = [focus];
-  distances.set(focus, 0);
-  for (const id of queue) {
-    const nextDistance = distances.get(id) + 1;
-    for (const group of groups) {
-      const neighbors = group.get(id);
-      if (!neighbors) continue;
-      for (const next of neighbors) {
-        if (distances.has(next.id)) continue;
-        distances.set(next.id, nextDistance);
-        queue.push(next.id);
-      }
+  const { idToIdx, idxToId, offsets, neighbors } = csrGraph(state.entities);
+  const start = idToIdx.get(focus);
+  if (start === undefined) return distances;
+  const n = idxToId.length;
+  const queue = new Int32Array(n);
+  const dist = new Int32Array(n).fill(-1);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = start;
+  dist[start] = 0;
+  while (head < tail) {
+    const u = queue[head++];
+    const nextDistance = dist[u] + 1;
+    const end = offsets[u + 1];
+    for (let i = offsets[u]; i < end; i++) {
+      const v = neighbors[i];
+      if (dist[v] !== -1) continue;
+      dist[v] = nextDistance;
+      queue[tail++] = v;
     }
+  }
+  for (let i = 0; i < tail; i++) {
+    const idx = queue[i];
+    distances.set(idxToId[idx], dist[idx]);
   }
   return distances;
 }
