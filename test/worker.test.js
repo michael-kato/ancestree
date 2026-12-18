@@ -130,7 +130,7 @@ test('public viewing and registered-user editing need no membership', async () =
   assert.equal(snapshot.entities[0].created_by, 'alice');
   assert.equal(snapshot.entities[0].data.given, 'Updated');
   assert.equal('members' in snapshot, false);
-  for (const path of ['/tree/log', '/tree/changes', '/tree/comments']) assert.equal((await request(path)).status, 200);
+  for (const path of ['/tree/comment-counts', '/tree/log', '/tree/changes', '/tree/comments']) assert.equal((await request(path)).status, 200);
   assert.equal((await request('/me', { user: 'bob' })).status, 200);
 });
 
@@ -256,13 +256,14 @@ test('100 idle polls execute 100 D1 queries for changes and log', async () => {
   assert.equal((await request('/tree/changesets', { user: 'alice', method: 'POST', body: { ops: [add('a')] } })).status, 201);
   assert.equal((await request('/tree/comments', { user: 'alice', method: 'POST', body: { body: 'Hello' } })).status, 201);
   const { tree } = await (await request('/tree')).json();
+  const { tree: commentTree } = await (await request('/tree/comment-counts')).json();
   const queries = trackQueries(DB);
 
   queries.reset();
   for (let i = 0; i < 100; i++) {
-    const res = await request(`/tree/changes?since=${tree.seq}&comment_since=${tree.comment_seq}`);
+    const res = await request(`/tree/changes?since=${tree.seq}&comment_since=${commentTree.comment_seq}`);
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { changesets: [], comments: [], next: tree.seq, next_comment: tree.comment_seq, more: false });
+    assert.deepEqual(await res.json(), { changesets: [], comments: [], next: tree.seq, next_comment: commentTree.comment_seq, more: false });
   }
   assert.equal(queries.count(), 100);
 
@@ -432,8 +433,9 @@ test('interleaved comments do not cause stale retries on POST /api/tree/changese
   assert.equal(res.status, 201);
   assert.equal(spy.entityReads, 1);
   const tree = (await (await request('/tree')).json()).tree;
+  const commentTree = (await (await request('/tree/comment-counts')).json()).tree;
   assert.equal(tree.seq, 2);
-  assert.equal(tree.comment_seq, 5);
+  assert.equal(commentTree.comment_seq, 5);
 });
 
 test('interleaved disjoint person attribute edits commit on first attempt with monotonic seq', async () => {
@@ -604,7 +606,7 @@ test('GET /api/tree uses seq-keyed edge cache, ETag 304, and omits deleted tombs
       body: { target: 'a', body: 'Hello A' },
     })).status, 201);
 
-    // 1. Cold edge cache miss: populates caches.default via ctx.waitUntil and returns live-only entities.
+    // 1. Cold edge cache miss: populates caches.default via ctx.waitUntil and returns live-only entities without comment_counts.
     const pending = [];
     const ctx = { waitUntil: (p) => pending.push(p) };
     DB.resetQueries();
@@ -612,8 +614,8 @@ test('GET /api/tree uses seq-keyed edge cache, ETag 304, and omits deleted tombs
     assert.equal(miss.status, 200);
     assert.equal(miss.headers.get('cache-control'), 'public, no-cache');
     const etag = miss.headers.get('etag');
-    assert.equal(etag, '"human:2:1:default"');
-    assert.equal(DB.queries, 3); // sharedTree + liveEntitiesRaw + commentCounts
+    assert.equal(etag, '"human:2:default"');
+    assert.equal(DB.queries, 2); // sharedTree + liveEntitiesRaw (no commentCounts)
     assert.equal(pending.length, 1);
     await Promise.all(pending);
     assert.equal(cache.stats.misses, 1);
@@ -621,16 +623,15 @@ test('GET /api/tree uses seq-keyed edge cache, ETag 304, and omits deleted tombs
 
     // Verify stored edge cache entry has immutable Cache-Control and seq-keyed URL.
     const [cacheKey, stored] = [...cache.store.entries()][0];
-    assert.equal(cacheKey, 'https://tree.test/__cache/tree/human/2/1/default');
+    assert.equal(cacheKey, 'https://tree.test/__cache/tree/human/2/default');
     assert.equal(stored.headers.get('cache-control'), 'public, max-age=31536000, immutable');
 
     const missBody = await miss.json();
-    assert.equal(missBody.tree.seq, 2);
-    assert.equal(missBody.tree.comment_seq, 1);
+    assert.deepEqual(missBody.tree, { id: 'human', seq: 2 });
     assert.equal(missBody.entities.length, 1);
     assert.equal(missBody.entities[0].id, 'a');
     assert.equal(missBody.entities[0].data.notes, 'Bio of A');
-    assert.deepEqual(missBody.comment_counts, { a: 1 });
+    assert.equal('comment_counts' in missBody, false);
 
     // 2. Warm edge cache hit: returns 200 with ETag + no-cache and executes only 1 D1 query (sharedTree).
     DB.resetQueries();
@@ -654,19 +655,206 @@ test('GET /api/tree uses seq-keyed edge cache, ETag 304, and omits deleted tombs
       assert.equal(cache.stats.hits, 1); // 304 short-circuits before cache.match
     }
 
-    // 4. Mutation advances seq; old ETag misses and caches a new seq entry.
-    assert.equal((await request('/tree/comments', {
-      user: 'bob', method: 'POST',
-      body: { target: 'a', body: 'Second comment' },
+    // 4. Comment mutations (chat post, comment edit, person comment add/delete) do NOT invalidate GET /api/tree.
+    const chatRes = await request('/tree/comments', { user: 'bob', method: 'POST', body: { body: 'Family chat message' } });
+    assert.equal(chatRes.status, 201);
+    const { comment: chatNote } = await chatRes.json();
+    assert.equal((await request(`/tree/comments/${chatNote.id}`, { user: 'bob', method: 'PATCH', body: { body: 'Edited chat' } })).status, 200);
+    const personCommentRes = await request('/tree/comments', { user: 'bob', method: 'POST', body: { target: 'a', body: 'Second comment' } });
+    assert.equal(personCommentRes.status, 201);
+    const { comment: personNote } = await personCommentRes.json();
+    assert.equal((await request(`/tree/comments/${personNote.id}`, { user: 'bob', method: 'DELETE' })).status, 200);
+
+    DB.resetQueries();
+    const stillNotModified = await request('/tree', { headers: { 'if-none-match': etag }, ctx });
+    assert.equal(stillNotModified.status, 304);
+    assert.equal(stillNotModified.headers.get('etag'), etag);
+    assert.equal((await stillNotModified.arrayBuffer()).byteLength, 0);
+    assert.equal(DB.queries, 1);
+
+    DB.resetQueries();
+    const stillWarmHit = await request('/tree', { ctx });
+    assert.equal(stillWarmHit.status, 200);
+    assert.equal(stillWarmHit.headers.get('etag'), etag);
+    assert.equal(DB.queries, 1);
+
+    // 5. Entity mutation advances tree.seq; old ETag misses and caches a new seq entry.
+    assert.equal((await request('/tree/changesets', {
+      user: 'alice', method: 'POST',
+      body: { ops: [{ id: 'a', base_rev: 1, data: { given: 'Alice', notes: 'Updated bio' } }] },
     })).status, 201);
     pending.length = 0;
     const afterEdit = await request('/tree', { headers: { 'if-none-match': etag }, ctx });
     assert.equal(afterEdit.status, 200);
-    assert.equal(afterEdit.headers.get('etag'), '"human:2:2:default"');
+    assert.equal(afterEdit.headers.get('etag'), '"human:3:default"');
     await Promise.all(pending);
-    assert.ok(cache.store.has('https://tree.test/__cache/tree/human/2/2/default'));
+    assert.ok(cache.store.has('https://tree.test/__cache/tree/human/3/default'));
     const updatedBody = await afterEdit.json();
-    assert.deepEqual(updatedBody.comment_counts, { a: 2 });
+    assert.deepEqual(updatedBody.tree, { id: 'human', seq: 3 });
+    assert.equal(updatedBody.entities[0].data.notes, 'Updated bio');
+  });
+});
+
+test('GET /api/tree/comment-counts uses comment_seq-keyed edge cache and ETag 304', async () => {
+  await withMockCaches(async (cache) => {
+    const { DB, request } = await setup();
+    assert.equal((await request('/tree/changesets', {
+      user: 'alice', method: 'POST',
+      body: { ops: [add('a'), add('b')] },
+    })).status, 201);
+    const firstComment = await request('/tree/comments', {
+      user: 'alice', method: 'POST',
+      body: { target: 'a', body: 'Hello A' },
+    });
+    assert.equal(firstComment.status, 201);
+    const { comment: note1 } = await firstComment.json();
+
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+
+    // 1. Cold miss
+    DB.resetQueries();
+    const miss = await request('/tree/comment-counts', { ctx });
+    assert.equal(miss.status, 200);
+    const etag = miss.headers.get('etag');
+    assert.equal(etag, '"human:1:comment-counts"');
+    assert.equal(miss.headers.get('cache-control'), 'public, no-cache');
+    assert.equal(miss.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(DB.queries, 2); // sharedTree + commentCounts
+    await Promise.all(pending);
+    assert.ok(cache.store.has('https://tree.test/__cache/comment-counts/human/1'));
+    assert.equal(
+      cache.store.get('https://tree.test/__cache/comment-counts/human/1').headers.get('cache-control'),
+      'public, max-age=31536000, immutable',
+    );
+    const missBody = await miss.json();
+    assert.deepEqual(missBody.tree, { id: 'human', comment_seq: 1 });
+    assert.deepEqual(missBody.comment_counts, { a: 1 });
+    assert.equal(typeof missBody.now, 'number');
+
+    // 2. Warm edge cache hit (1 D1 query)
+    DB.resetQueries();
+    const hit = await request('/tree/comment-counts', { ctx });
+    assert.equal(hit.status, 200);
+    assert.equal(hit.headers.get('etag'), etag);
+    assert.equal(DB.queries, 1);
+    assert.equal(cache.stats.hits, 1);
+    assert.deepEqual(await hit.json(), missBody);
+
+    // 3. Matching If-None-Match (strong and weak)
+    for (const inm of [etag, `W/${etag}`]) {
+      DB.resetQueries();
+      const notModified = await request('/tree/comment-counts', { headers: { 'if-none-match': inm }, ctx });
+      assert.equal(notModified.status, 304);
+      assert.equal(notModified.headers.get('etag'), etag);
+      assert.equal(notModified.headers.get('cache-control'), 'public, no-cache');
+      assert.equal((await notModified.arrayBuffer()).byteLength, 0);
+      assert.equal(DB.queries, 1);
+    }
+
+    // 4. Comment delete advances comment_seq and updates counts
+    assert.equal((await request(`/tree/comments/${note1.id}`, { user: 'alice', method: 'DELETE' })).status, 200);
+    pending.length = 0;
+    const afterDelete = await request('/tree/comment-counts', { headers: { 'if-none-match': etag }, ctx });
+    assert.equal(afterDelete.status, 200);
+    assert.equal(afterDelete.headers.get('etag'), '"human:2:comment-counts"');
+    await Promise.all(pending);
+    const updatedBody = await afterDelete.json();
+    assert.deepEqual(updatedBody.tree, { id: 'human', comment_seq: 2 });
+    assert.deepEqual(updatedBody.comment_counts, {});
+  });
+});
+
+test('GET /api/tree/comments caches threads by comment_seq and invalidates on comment writes and user rename', async () => {
+  await withMockCaches(async (cache) => {
+    const { DB, request } = await setup();
+    assert.equal((await request('/tree/changesets', {
+      user: 'alice', method: 'POST',
+      body: { ops: [add('a')] },
+    })).status, 201);
+    const chatCreate = await request('/tree/comments', { user: 'alice', method: 'POST', body: { body: 'Chat hi' } });
+    assert.equal(chatCreate.status, 201);
+    const { comment: chatNote } = await chatCreate.json();
+    assert.equal((await request('/tree/comments', { user: 'alice', method: 'POST', body: { target: 'a', body: 'About A' } })).status, 201);
+
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+
+    // 1. Family chat thread (no target)
+    DB.resetQueries();
+    const chatMiss = await request('/tree/comments', { ctx });
+    assert.equal(chatMiss.status, 200);
+    const chatEtag = chatMiss.headers.get('etag');
+    assert.equal(chatEtag, '"human:2:comments:chat"');
+    assert.equal(chatMiss.headers.get('cache-control'), 'public, no-cache');
+    assert.equal(chatMiss.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(DB.queries, 2); // sharedTree + comments
+    await Promise.all(pending);
+    assert.ok(cache.store.has('https://tree.test/__cache/comments/human/2/chat'));
+    const chatBody = await chatMiss.json();
+    assert.equal(chatBody.comments.length, 1);
+    assert.equal(chatBody.comments[0].body, 'Chat hi');
+    assert.equal(chatBody.comments[0].user_name, 'alice');
+
+    // Edge cache hit for chat thread takes 1 D1 query
+    DB.resetQueries();
+    const chatHit = await request('/tree/comments', { ctx });
+    assert.equal(chatHit.status, 200);
+    assert.equal(chatHit.headers.get('etag'), chatEtag);
+    assert.equal(DB.queries, 1);
+    assert.deepEqual(await chatHit.json(), chatBody);
+
+    // 304 for chat thread
+    DB.resetQueries();
+    const chat304 = await request('/tree/comments', { headers: { 'if-none-match': chatEtag }, ctx });
+    assert.equal(chat304.status, 304);
+    assert.equal((await chat304.arrayBuffer()).byteLength, 0);
+    assert.equal(DB.queries, 1);
+
+    // 2. Person thread (?target=a) has its own ETag and edge cache key
+    pending.length = 0;
+    DB.resetQueries();
+    const personMiss = await request('/tree/comments?target=a', { ctx });
+    assert.equal(personMiss.status, 200);
+    const personEtag = personMiss.headers.get('etag');
+    assert.equal(personEtag, '"human:2:comments:a"');
+    assert.equal(DB.queries, 2);
+    await Promise.all(pending);
+    assert.ok(cache.store.has('https://tree.test/__cache/comments/human/2/a'));
+
+    DB.resetQueries();
+    const personHit = await request('/tree/comments?target=a', { ctx });
+    assert.equal(personHit.status, 200);
+    assert.equal(DB.queries, 1);
+
+    DB.resetQueries();
+    const person304 = await request('/tree/comments?target=a', { headers: { 'if-none-match': `W/${personEtag}` }, ctx });
+    assert.equal(person304.status, 304);
+    assert.equal(DB.queries, 1);
+
+    // 3. Comment edit advances comment_seq and invalidates cached thread
+    assert.equal((await request(`/tree/comments/${chatNote.id}`, { user: 'alice', method: 'PATCH', body: { body: 'Chat edited' } })).status, 200);
+    pending.length = 0;
+    const afterEdit = await request('/tree/comments', { headers: { 'if-none-match': chatEtag }, ctx });
+    assert.equal(afterEdit.status, 200);
+    const editedEtag = afterEdit.headers.get('etag');
+    assert.equal(editedEtag, '"human:3:comments:chat"');
+    await Promise.all(pending);
+    assert.equal((await afterEdit.json()).comments[0].body, 'Chat edited');
+
+    // 4. PATCH /api/me with unchanged name does not bump comment_seq
+    assert.equal((await request('/me', { user: 'alice', method: 'PATCH', body: { name: 'alice' } })).status, 200);
+    const afterNoopRename = await request('/tree/comments', { headers: { 'if-none-match': editedEtag }, ctx });
+    assert.equal(afterNoopRename.status, 304);
+
+    // 5. PATCH /api/me with a new name bumps comment_seq and updates user_name in cached comments
+    assert.equal((await request('/me', { user: 'alice', method: 'PATCH', body: { name: 'Alice Renamed' } })).status, 200);
+    pending.length = 0;
+    const afterRename = await request('/tree/comments', { headers: { 'if-none-match': editedEtag }, ctx });
+    assert.equal(afterRename.status, 200);
+    assert.equal(afterRename.headers.get('etag'), '"human:4:comments:chat"');
+    await Promise.all(pending);
+    assert.equal((await afterRename.json()).comments[0].user_name, 'Alice Renamed');
   });
 });
 
@@ -1447,6 +1635,8 @@ test('json API responses include x-content-type-options nosniff and default no-s
   for (const [path, status, expectedCache] of [
     ['/config', 200, 'no-store'],
     ['/tree', 200, 'public, no-cache'],
+    ['/tree/comment-counts', 200, 'public, no-cache'],
+    ['/tree/comments', 200, 'public, no-cache'],
     ['/tree/changes', 200, 'no-store'],
     ['/me', 401, 'no-store'],
     ['/does-not-exist', 404, 'no-store'],

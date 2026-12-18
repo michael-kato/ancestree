@@ -174,7 +174,9 @@ async function me(c) {
 
 async function renameMe(c) {
   const name = str(c.body.name, 'Name', 1, 80);
-  await S.setUserName(c.env.DB, c.user.id, name);
+  if (name !== c.user.name) {
+    await S.renameUser(c.env.DB, c.user.id, name, SHARED_TREE_ID);
+  }
   return json({ user: { ...c.user, name } });
 }
 
@@ -202,22 +204,14 @@ function serializeChangesetsRaw(sets) {
   return sets.length ? `[${sets.map(serializeChangesetRaw).join(',')}]` : '[]';
 }
 
-async function getTree(c) {
-  // Read the sequence before entities so polling cannot miss an edit.
-  const tree = c.tree;
-  const view = c.url.searchParams.get('view') === 'map' ? 'map' : 'default';
-  const versionKey = view === 'map' ? `${tree.seq}` : `${tree.seq}:${tree.comment_seq ?? 0}`;
-  const etag = `"${tree.id}:${versionKey}:${view}"`;
+async function cachedJson(c, { etag, cachePath, buildBody }) {
   const clientHeaders = { etag, 'cache-control': 'public, no-cache', 'x-content-type-options': 'nosniff' };
   if (etagMatches(c.req.headers.get('if-none-match'), etag)) {
     return new Response(null, { status: 304, headers: clientHeaders });
   }
 
   const cache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
-  const cachePath = view === 'map' ? `${tree.seq}/map` : `${tree.seq}/${tree.comment_seq ?? 0}/default`;
-  const cacheKey = cache
-    ? new Request(`${c.url.origin}/__cache/tree/${encodeURIComponent(tree.id)}/${cachePath}`)
-    : null;
+  const cacheKey = cache ? new Request(`${c.url.origin}${cachePath}`) : null;
   if (cache) {
     const cached = await cache.match(cacheKey);
     if (cached) {
@@ -228,21 +222,7 @@ async function getTree(c) {
     }
   }
 
-  let body;
-  if (view === 'map') {
-    const rows = await S.liveEntitiesRaw(c.env.DB, tree.id, { stripNotes: true });
-    const entitiesJson = `[${rows.map(serializeEntityRaw).join(',')}]`;
-    body = `{"tree":${JSON.stringify(tree)},"entities":${entitiesJson},"now":${c.now}}`;
-  } else {
-    const [rows, counts] = await Promise.all([
-      S.liveEntitiesRaw(c.env.DB, tree.id),
-      S.commentCounts(c.env.DB, tree.id),
-    ]);
-    const entitiesJson = `[${rows.map(serializeEntityRaw).join(',')}]`;
-    // The client treats comments created by now as already counted.
-    body = `{"tree":${JSON.stringify(tree)},"entities":${entitiesJson},"comment_counts":${JSON.stringify(counts)},"now":${c.now}}`;
-  }
-
+  const body = await buildBody();
   if (cache) {
     const edgeResponse = new Response(body, {
       status: 200,
@@ -260,6 +240,44 @@ async function getTree(c) {
   return new Response(body, {
     status: 200,
     headers: { 'content-type': 'application/json', ...clientHeaders },
+  });
+}
+
+async function getTree(c) {
+  // Read the sequence before entities so polling cannot miss an edit.
+  const tree = c.tree;
+  const view = c.url.searchParams.get('view') === 'map' ? 'map' : 'default';
+  return cachedJson(c, {
+    etag: `"${tree.id}:${tree.seq}:${view}"`,
+    cachePath: `/__cache/tree/${encodeURIComponent(tree.id)}/${tree.seq}/${view}`,
+    buildBody: async () => {
+      if (view === 'map') {
+        const rows = await S.liveEntitiesRaw(c.env.DB, tree.id, { stripNotes: true });
+        const entitiesJson = `[${rows.map(serializeEntityRaw).join(',')}]`;
+        return `{"tree":${JSON.stringify(tree)},"entities":${entitiesJson},"now":${c.now}}`;
+      }
+      const rows = await S.liveEntitiesRaw(c.env.DB, tree.id);
+      const entitiesJson = `[${rows.map(serializeEntityRaw).join(',')}]`;
+      return `{"tree":${JSON.stringify({ id: tree.id, seq: tree.seq })},"entities":${entitiesJson},"now":${c.now}}`;
+    },
+  });
+}
+
+async function getCommentCounts(c) {
+  const tree = c.tree;
+  const commentSeq = tree.comment_seq ?? 0;
+  return cachedJson(c, {
+    etag: `"${tree.id}:${commentSeq}:comment-counts"`,
+    cachePath: `/__cache/comment-counts/${encodeURIComponent(tree.id)}/${commentSeq}`,
+    buildBody: async () => {
+      const counts = await S.commentCounts(c.env.DB, tree.id);
+      // The client treats comments created by now as already counted.
+      return JSON.stringify({
+        tree: { id: tree.id, comment_seq: commentSeq },
+        comment_counts: counts,
+        now: c.now,
+      });
+    },
   });
 }
 
@@ -351,7 +369,14 @@ async function changes(c) {
 async function listComments(c) {
   const target = c.url.searchParams.get('target') || null;
   if (target) id(target, 'target');
-  return json({ comments: await S.comments(c.env.DB, c.tree.id, target) });
+  const tree = c.tree;
+  const commentSeq = tree.comment_seq ?? 0;
+  const threadKey = target || 'chat';
+  return cachedJson(c, {
+    etag: `"${tree.id}:${commentSeq}:comments:${threadKey}"`,
+    cachePath: `/__cache/comments/${encodeURIComponent(tree.id)}/${commentSeq}/${encodeURIComponent(threadKey)}`,
+    buildBody: async () => JSON.stringify({ comments: await S.comments(c.env.DB, tree.id, target) }),
+  });
 }
 
 async function addComment(c) {
@@ -501,10 +526,11 @@ const ROUTES = [
   ['PATCH', '/api/me', renameMe, 'user'],
   ['GET', '/api/places', places, 'user'],
   ['GET', '/api/tree', getTree, 'public', { tree: 'seq' }],
+  ['GET', '/api/tree/comment-counts', getCommentCounts, 'public', { tree: 'seq' }],
   ['POST', '/api/tree/changesets', commit, 'user', { tree: 'seq', maxBytes: MAX_CHANGESET_BYTES }],
   ['GET', '/api/tree/log', log, 'public', { tree: 'seq' }],
   ['GET', '/api/tree/changes', changes, 'public', { tree: 'seq' }],
-  ['GET', '/api/tree/comments', listComments, 'public', { tree: 'id' }],
+  ['GET', '/api/tree/comments', listComments, 'public', { tree: 'seq' }],
   ['POST', '/api/tree/comments', addComment, 'user', { tree: 'id' }],
   ['PATCH', '/api/tree/comments/:id', editComment, 'user', { tree: 'id', comment: true }],
   ['DELETE', '/api/tree/comments/:id', deleteComment, 'user', { tree: 'id', comment: true }],
