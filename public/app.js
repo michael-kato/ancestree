@@ -2,9 +2,10 @@
 import * as d3 from './vendor/d3-custom-7.9.0.esm.min.js';
 import * as T from './tree.js';
 import * as G from './view.js';
-import { familyLayout, layoutKey } from './layout.js';
+import { layoutKey } from './layout.js';
 import { TABLIST_LABEL, TABPANEL_ID, tabId, nextTabIndex } from './tabs.js';
 import { createEdgeRouter } from './edge-router.js';
+import { createLayoutRunner } from './layout-runner.js';
 import { loadThreadComments, resolveRoute, watchFontLoad } from './startup.js';
 import { PAN_DIRECTIONS, panViewport, bindCanvasKeyboard, chevronIcon } from './viewport.js';
 
@@ -232,11 +233,15 @@ function stopTree() {
   quick = null;
   clearInterval(V.pollTimer);
   V.playing = false;
+  V.layoutRunner?.dispose();
   V.edgeRouter?.dispose();
   V = null;
 }
 
-addEventListener('pagehide', () => V?.edgeRouter?.dispose());
+addEventListener('pagehide', () => {
+  V?.layoutRunner?.dispose();
+  V?.edgeRouter?.dispose();
+});
 
 const editor = (person) => T.canEdit(me?.user.id, person);
 
@@ -250,6 +255,7 @@ async function treeScreen(data) {
     mode: 'live', frame: 0, year: null, playing: false, speed: 1,
     selected, tab: selected ? 'person' : 'chat', form: null, connect: null,
     comments: new Map(), commentsLoading: new Map(), drawn: null, drawToken: 0, fitted: false, sound: true,
+    layoutRunner: createLayoutRunner(),
     edgeRouter: createEdgeRouter(),
     counts: new Map(Object.entries(data.comment_counts)), loadedAt: data.now, noteLive: new Map(), distanceLabels: new Map(),
     renderedThreadListKey: null, renderedComposerKey: null, renderedForm: null,
@@ -479,7 +485,9 @@ async function draw({ highlight = new Set(), duration = 450, fit = false, state:
     if (V.layoutCache?.key === key) {
       cached = { state, key, cards, layout: V.layoutCache.layout, pos: V.layoutCache.pos };
     } else {
-      cached = { state, key, cards, ...familyLayout(layoutGraph, cards, d3) };
+      const computed = await V.layoutRunner.compute(token, layoutGraph, cards);
+      if (!computed || !V || token !== V.drawToken) return;
+      cached = { state, key, cards, ...computed };
     }
     V.layoutCache = cached;
   }
