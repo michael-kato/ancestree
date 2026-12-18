@@ -206,15 +206,17 @@ test('HTML entry points preload /api/tree and core modules and JS files use vend
   assert.ok(homeHtml.includes('<link rel="preload" as="fetch" href="/api/tree/comment-counts" crossorigin="anonymous">'), 'public/index.html should preload /api/tree/comment-counts');
   assert.ok(mapHtml.includes('<link rel="preload" as="fetch" href="/api/tree?view=map" crossorigin="anonymous">'), 'public/family-map/index.html should preload /api/tree?view=map');
 
-  for (const href of ['/vendor/d3-7.9.0.esm.min.js', '/tree.js', '/view.js', '/layout.js']) {
+  for (const href of ['/vendor/d3-custom-7.9.0.esm.min.js', '/tree.js', '/view.js', '/layout.js']) {
     assert.ok(homeHtml.includes(`<link rel="modulepreload" href="${href}">`), `public/index.html missing modulepreload for ${href}`);
   }
-  for (const href of ['/vendor/d3-7.9.0.esm.min.js', '/tree.js', './layout.js', './settings.js']) {
+  for (const href of ['/vendor/d3-custom-7.9.0.esm.min.js', '/tree.js', './layout.js', './settings.js']) {
     assert.ok(mapHtml.includes(`<link rel="modulepreload" href="${href}">`), `public/family-map/index.html missing modulepreload for ${href}`);
   }
+  assert.equal(homeHtml.includes('/vendor/d3-7.9.0.esm.min.js'), false, 'public/index.html must not preload monolithic D3 bundle');
+  assert.equal(mapHtml.includes('/vendor/d3-7.9.0.esm.min.js'), false, 'public/family-map/index.html must not preload monolithic D3 bundle');
 
   assert.equal(appJs.includes('cdn.jsdelivr.net'), false, 'public/app.js must not import D3 from external CDN');
   assert.equal(mapJs.includes('cdn.jsdelivr.net'), false, 'public/family-map/map.js must not import D3 from external CDN');
-  assert.ok(appJs.includes("'./vendor/d3-7.9.0.esm.min.js'"), 'public/app.js should import local vendored D3');
-  assert.ok(mapJs.includes("'../vendor/d3-7.9.0.esm.min.js'"), 'public/family-map/map.js should import local vendored D3');
+  assert.ok(appJs.includes("'./vendor/d3-custom-7.9.0.esm.min.js'"), 'public/app.js should import local vendored D3 subset');
+  assert.ok(mapJs.includes("'../vendor/d3-custom-7.9.0.esm.min.js'"), 'public/family-map/map.js should import local vendored D3 subset');
 });

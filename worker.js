@@ -181,13 +181,27 @@ async function renameMe(c) {
 }
 
 function etagMatches(header, etag) {
-  if (!header) return false;
+  if (!header || !etag) return false;
   if (header.trim() === '*') return true;
-  return header.split(',').some((tag) => tag.trim().replace(/^W\//, '') === etag);
+  const normalized = etag.replace(/^W\//, '');
+  return header.split(',').some((tag) => tag.trim().replace(/^W\//, '') === normalized);
 }
 
 function serializeEntityRaw(row) {
   return `{"id":${JSON.stringify(row.id)},"kind":${JSON.stringify(row.kind)},"rev":${row.rev},"data":${row.data},"deleted":${row.deleted},"created_seq":${row.created_seq},"seq":${row.seq},"created_by":${JSON.stringify(row.created_by ?? null)}}`;
+}
+
+function serializeOpRaw(op) {
+  return `{"entity_id":${JSON.stringify(op.entity_id)},"kind":${JSON.stringify(op.kind)},"rev":${op.rev},"data":${op.data},"deleted":${op.deleted},"created_by":${JSON.stringify(op.created_by ?? null)}}`;
+}
+
+function serializeChangesetRaw(cs) {
+  const opsJson = cs.ops.length ? `[${cs.ops.map(serializeOpRaw).join(',')}]` : '[]';
+  return `{"seq":${cs.seq},"user_id":${JSON.stringify(cs.user_id)},"user_name":${JSON.stringify(cs.user_name ?? null)},"message":${JSON.stringify(cs.message)},"created_at":${cs.created_at},"ops":${opsJson}}`;
+}
+
+function serializeChangesetsRaw(sets) {
+  return sets.length ? `[${sets.map(serializeChangesetRaw).join(',')}]` : '[]';
 }
 
 async function cachedJson(c, { etag, cachePath, buildBody }) {
@@ -284,10 +298,45 @@ const after = (c, name) => Math.max(0, Number.parseInt(c.url.searchParams.get(na
 async function log(c) {
   const cursor = after(c, 'after');
   if (cursor >= c.tree.seq) return json({ changesets: [], more: false });
-  const sets = await S.changesets(c.env.DB, c.tree.id, cursor, PAGE);
+
+  const cache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+  const cacheKey = cache && cursor + PAGE <= c.tree.seq
+    ? new Request(`${c.url.origin}/__cache/log/${encodeURIComponent(c.tree.id)}/${cursor}/${PAGE}`)
+    : null;
+  const fullHeaders = {
+    'content-type': 'application/json',
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'public, max-age=31536000, immutable',
+  };
+  if (cacheKey) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      return new Response(cached.body, { status: 200, headers: fullHeaders });
+    }
+  }
+
+  const sets = await S.changesetsRaw(c.env.DB, c.tree.id, cursor, PAGE);
   const full = sets.length === PAGE;
-  // A full page can never change, so the browser may keep it forever.
-  return json({ changesets: sets, more: full }, 200, full ? { 'cache-control': 'private, max-age=31536000, immutable' } : {});
+  const body = `{"changesets":${serializeChangesetsRaw(sets)},"more":${full}}`;
+  if (full) {
+    // A full page can never change, so browsers and the edge may keep it forever.
+    if (cache) {
+      const putKey = cacheKey || new Request(`${c.url.origin}/__cache/log/${encodeURIComponent(c.tree.id)}/${cursor}/${PAGE}`);
+      const edgeResponse = new Response(body, { status: 200, headers: fullHeaders });
+      const put = cache.put(putKey, edgeResponse);
+      if (c.ctx?.waitUntil) c.ctx.waitUntil(put);
+      else await put;
+    }
+    return new Response(body, { status: 200, headers: fullHeaders });
+  }
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'no-store',
+    },
+  });
 }
 
 async function changes(c) {
@@ -300,13 +349,21 @@ async function changes(c) {
     return json({ changesets: [], comments: [], next: since, next_comment: commentSince, more: false });
   }
   const [sets, notes] = await Promise.all([
-    wantChanges ? S.changesets(c.env.DB, c.tree.id, since, PAGE) : [],
+    wantChanges ? S.changesetsRaw(c.env.DB, c.tree.id, since, PAGE) : [],
     wantComments ? S.commentsSince(c.env.DB, c.tree.id, commentSince, PAGE) : [],
   ]);
   const next = sets.length ? sets[sets.length - 1].seq : since;
   const nextComment = notes.length ? notes[notes.length - 1].seq : commentSince;
   const more = sets.length === PAGE || notes.length === PAGE;
-  return json({ changesets: sets, comments: notes, next, next_comment: nextComment, more });
+  const body = `{"changesets":${serializeChangesetsRaw(sets)},"comments":${JSON.stringify(notes)},"next":${next},"next_comment":${nextComment},"more":${more}}`;
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'application/json',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'no-store',
+    },
+  });
 }
 
 async function listComments(c) {
@@ -331,8 +388,7 @@ async function addComment(c) {
     body: str(c.body.body, 'Comment', 1, 4000),
     created_at: c.now,
   };
-  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'POST', { treeId: c.tree.id, note });
-  if (!r.ok) return r;
+  await S.addComment(c.env.DB, c.tree.id, note);
   return json({ comment: { ...note, user_name: c.user.name } }, 201);
 }
 
@@ -347,19 +403,13 @@ async function ownComment(c) {
 async function editComment(c) {
   await ownComment(c);
   const body = str(c.body.body, 'Comment', 1, 4000);
-  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'PATCH', {
-    treeId: c.tree.id, id: c.params.id, body, now: c.now,
-  });
-  if (!r.ok) return r;
+  await S.editComment(c.env.DB, c.tree.id, c.params.id, body, c.now);
   return json({ ok: true });
 }
 
 async function deleteComment(c) {
   await ownComment(c);
-  const r = await coordinatorRequest(c.env, c.tree.id, '/comments', 'DELETE', {
-    treeId: c.tree.id, id: c.params.id, now: c.now,
-  });
-  if (!r.ok) return r;
+  await S.deleteComment(c.env.DB, c.tree.id, c.params.id, c.now);
   return json({ ok: true });
 }
 
@@ -401,19 +451,49 @@ async function uploadMedia(c) {
 }
 
 async function getMedia(c) {
-  const obj = await S.getMedia(c.env.DB, c.env.MEDIA, c.tree.id, id(c.params.id, 'id'));
+  const mediaId = id(c.params.id, 'id');
+  const ifNoneMatch = c.req.headers.get('if-none-match');
+  const cache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+  const cacheKey = cache
+    ? new Request(`${c.url.origin}/__cache/media/${encodeURIComponent(c.tree.id)}/${encodeURIComponent(mediaId)}`)
+    : null;
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const cachedEtag = cached.headers.get('etag');
+      if (cachedEtag && etagMatches(ifNoneMatch, cachedEtag)) {
+        cached.body?.cancel?.().catch(() => {});
+        return new Response(null, { status: 304, headers: cached.headers });
+      }
+      return cached;
+    }
+  }
+
+  const obj = await S.getMedia(c.env.DB, c.env.MEDIA, c.tree.id, mediaId);
   if (!obj) throw new HttpError(404, 'File not found');
   const contentType = obj.httpMetadata?.contentType || 'application/octet-stream';
   const headers = {
     'content-type': contentType,
-    'cache-control': 'private, max-age=31536000, immutable',
+    'cache-control': 'public, max-age=31536000, immutable',
     'x-content-type-options': 'nosniff',
     'content-security-policy': 'sandbox',
-    etag: obj.httpEtag,
   };
+  if (obj.httpEtag) headers.etag = obj.httpEtag;
   const mime = contentType.split(';')[0].trim().toLowerCase();
   if (!MEDIA_TYPES.includes(mime)) headers['content-disposition'] = 'attachment';
-  return new Response(obj.body, { headers });
+
+  const response = new Response(obj.body, { status: 200, headers });
+  const isNotModified = Boolean(obj.httpEtag && etagMatches(ifNoneMatch, obj.httpEtag));
+  if (cache) {
+    const put = cache.put(cacheKey, isNotModified ? response : response.clone());
+    if (c.ctx?.waitUntil) c.ctx.waitUntil(put);
+    else await put;
+  }
+  if (isNotModified) {
+    if (!cache) response.body?.cancel?.().catch(() => {});
+    return new Response(null, { status: 304, headers });
+  }
+  return response;
 }
 
 // Town, State, Country suggestions for birthplaces, from Photon (OpenStreetMap). Proxied so

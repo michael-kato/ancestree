@@ -8,7 +8,7 @@
 <meta name="description" content="One shared human tree. Free to view. Open to registered contributors.">
 <link rel="preload" as="fetch" href="/api/tree" crossorigin="anonymous">
 <link rel="preload" as="fetch" href="/api/tree/comment-counts" crossorigin="anonymous">
-<link rel="modulepreload" href="/vendor/d3-7.9.0.esm.min.js">
+<link rel="modulepreload" href="/vendor/d3-custom-7.9.0.esm.min.js">
 <link rel="modulepreload" href="/tree.js">
 <link rel="modulepreload" href="/view.js">
 <link rel="modulepreload" href="/layout.js">
@@ -36,6 +36,10 @@
   --focus-gap: #111b29;
   --focus-width: 3px;
   --focus-offset: 2px;
+  --active-surface: var(--paper-2);
+  --active-border: var(--sun);
+  --active-accent: var(--sun);
+  --active-ink: var(--ink);
   --font: "Atkinson Hyperlegible Next", system-ui, sans-serif;
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
   color-scheme: dark;
@@ -96,8 +100,8 @@ fieldset.field > legend { padding: 0; margin-bottom: var(--s1); font-size: 14px;
 .icon-btn:hover { background: var(--paper-2); color: var(--ink); }
 .place { position: relative; }
 .suggest { position: absolute; z-index: 5; left: 0; right: 0; top: 100%; margin: 4px 0 0; padding: 4px; list-style: none; background: var(--paper); border: 1.5px solid var(--rule); border-radius: 8px; box-shadow: 0 12px 28px -12px rgba(6, 18, 44, .5); font-weight: 400; font-size: 15px; color: var(--ink); }
-.suggest li { padding: 8px 10px; border-radius: 6px; cursor: pointer; }
-.suggest li:hover, .suggest li[aria-selected="true"] { background: var(--paper-2); }
+.suggest li { padding: 8px 10px; border-left: 3px solid transparent; border-radius: 6px; cursor: pointer; }
+.suggest li:hover, .suggest li[aria-selected="true"] { background: var(--active-surface); border-left-color: var(--active-border); color: var(--active-ink); }
 .field input:focus, .field select:focus, .field textarea:focus, .composer textarea:focus { border-color: var(--ink); }
 .field input:focus-visible, .field select:focus-visible, .field textarea:focus-visible, .composer textarea:focus-visible { outline: var(--focus-width) solid var(--focus); outline-offset: var(--focus-offset); box-shadow: 0 0 0 var(--focus-offset) var(--focus-gap); }
 .row { display: flex; gap: var(--s3); flex-wrap: wrap; align-items: center; }
@@ -105,7 +109,7 @@ fieldset.field > legend { padding: 0; margin-bottom: var(--s1); font-size: 14px;
 .stack { display: grid; gap: var(--s4); }
 .hint { font-size: 14px; color: var(--ink-soft); }
 .check { display: flex; gap: var(--s2); align-items: center; }
-.check input { width: 18px; height: 18px; accent-color: var(--prussian); }
+.check input { width: 18px; height: 18px; accent-color: var(--active-accent); }
 .more summary { cursor: pointer; font-weight: 600; color: var(--ink-soft); padding: var(--s1) 0; }
 .more[open] summary { margin-bottom: var(--s3); }
 .error { color: var(--danger); font-size: 14px; }
@@ -124,8 +128,8 @@ fieldset.field > legend { padding: 0; margin-bottom: var(--s1); font-size: 14px;
 .bar .spacer { flex: 1; }
 .person-picker { width: 180px; min-height: 32px; padding: 4px 8px; border: 1.5px solid var(--rule); border-radius: 8px; background: var(--paper); color: var(--ink); font-size: 14px; }
 .modes { display: inline-flex; border: 1.5px solid var(--rule); border-radius: 8px; padding: 2px; }
-.modes button { border: 0; background: none; padding: 6px 12px; border-radius: 5px; cursor: pointer; font-weight: 600; color: var(--ink-soft); }
-.modes button[aria-pressed="true"] { background: var(--prussian); color: var(--print); }
+.modes button { border: 1.5px solid transparent; background: none; padding: 6px 12px; border-radius: 5px; cursor: pointer; font-weight: 600; color: var(--ink-soft); }
+.modes button[aria-pressed="true"] { background: var(--active-surface); border-color: var(--active-border); color: var(--active-ink); }
 
 .stage { position: relative; overflow: hidden; }
 .stage > svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }

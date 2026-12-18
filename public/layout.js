@@ -5,6 +5,7 @@ function radialSeeds(nodes, links) {
     adj.get(target).push(source);
   }
   const remaining = new Set(adj.keys());
+  const byId = new Map(nodes.map((n) => [n.id, n]));
   while (remaining.size) {
     const root = [...remaining].sort((a, b) => adj.get(b).length - adj.get(a).length || a.localeCompare(b))[0];
     const order = [{ id: root, depth: 0, children: [], weight: 1 }];
@@ -16,7 +17,6 @@ function radialSeeds(nodes, links) {
       order.push(child);
     }
     for (const branch of [...order].reverse()) branch.weight += branch.children.reduce((sum, c) => sum + c.weight, 0);
-    const byId = new Map(nodes.map((n) => [n.id, n]));
     const place = (branch, start, end) => {
       const angle = (start + end) / 2;
       Object.assign(byId.get(branch.id), { x: Math.cos(angle) * branch.depth * 220, y: Math.sin(angle) * branch.depth * 220 });
@@ -39,6 +39,44 @@ export function layoutKey(graph, cards) {
   ]);
 }
 
+function resolveCollisions(nodes, pad = 18, maxPasses = 250) {
+  const order = nodes.slice();
+  const margin = pad * 2;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    order.sort((a, b) => (a.x - a.radius) - (b.x - b.radius) || a.id.localeCompare(b.id));
+    let moved = false;
+    for (let i = 0; i < order.length; i++) {
+      const a = order[i];
+      const maxX = a.x + a.radius + margin;
+      for (let j = i + 1; j < order.length; j++) {
+        const b = order[j];
+        if (b.x - b.radius >= maxX) break;
+        const minDist = a.radius + b.radius + margin;
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        const distSq = dx * dx + dy * dy;
+        const thresh = minDist - 0.01;
+        if (distSq >= thresh * thresh) continue;
+        let dist = Math.sqrt(distSq);
+        if (dist < 1e-6) {
+          dx = 1;
+          dy = 0;
+          dist = 1;
+        }
+        const push = (minDist - dist) * 0.5;
+        const ux = dx / dist;
+        const uy = dy / dist;
+        a.x -= ux * push;
+        a.y -= uy * push;
+        b.x += ux * push;
+        b.y += uy * push;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+}
+
 export function familyLayout(graph, cards, force) {
   const nodes = graph.people.map((p) => ({ id: p.id, radius: cards.get(p.id).width / 2 }));
   nodes.push(...graph.unions.map((u) => ({ id: u.id, radius: 14 })));
@@ -48,15 +86,16 @@ export function familyLayout(graph, cards, force) {
     ...u.children.map((c) => ({ source: u.id, target: c, gap: 76 })),
   ]);
   radialSeeds(nodes, links);
-  const collision = force.forceCollide((n) => n.radius + 18).iterations(4);
+  const collision = force.forceCollide((n) => n.radius + 18).iterations(1);
   const simulation = force.forceSimulation(nodes).stop()
     .force('links', force.forceLink(links).id((n) => n.id).distance((e) => e.source.radius + e.target.radius + e.gap).strength(1))
-    .force('charge', force.forceManyBody().strength(-150))
+    .force('charge', force.forceManyBody().strength(-150).distanceMax(800))
     .force('collision', collision)
     .force('x', force.forceX(0).strength(0.02))
     .force('y', force.forceY(0).strength(0.02));
-  simulation.tick(500);
-  simulation.force('links', null).force('charge', null).force('x', null).force('y', null).alpha(0).tick(100);
+  const alphaMin = simulation.alphaMin();
+  for (let i = 0; i < 500 && simulation.alpha() > alphaMin; i++) simulation.tick();
+  resolveCollisions(nodes, 18, 250);
   const left = Math.min(...nodes.map((n) => n.x - n.radius)), top = Math.min(...nodes.map((n) => n.y - n.radius));
   const right = Math.max(...nodes.map((n) => n.x + n.radius)), bottom = Math.max(...nodes.map((n) => n.y + n.radius));
   const pos = new Map(nodes.map((n) => [n.id, { ...cards.get(n.id), x: n.x - n.radius - left, y: n.y - n.radius - top, width: n.radius * 2, height: n.radius * 2 }]));

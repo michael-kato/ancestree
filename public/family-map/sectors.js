@@ -1,5 +1,6 @@
 import {cardLayout} from '../view.js';
 import {lifespan} from '../tree.js';
+import {createCircleGrid} from './spatial-index.js';
 export const polar=(angle,radius)=>[Math.sin(angle)*radius,-Math.cos(angle)*radius];
 const GAP=64,CENTER_GAP=80,GUTTER=20,SWEEP=2*Math.PI-0.6;
 const ANCESTOR_SWEEP=4.6,DESCENDANT_SWEEP=Math.PI-0.3;
@@ -45,9 +46,10 @@ function centralPositions(members,wide) {
 }
 
 function attachment(node,members,index) {
-  const edge=index.edges.find(e=>e.id===node.data.ref),ids=members.map(p=>p.id);
+  const edge=index.edgesById?index.edgesById.get(node.data.ref):index.edges.find(e=>e.id===node.data.ref),ids=members.map(p=>p.id);
   if(ids.includes(edge.data.child))return ids.indexOf(edge.data.child);
-  const parents=index.unions.find(u=>u.children.includes(edge.data.child)).parents;
+  const union=index.unionByChild?index.unionByChild.get(edge.data.child):index.unions.find(u=>u.children.includes(edge.data.child));
+  const parents=union.parents;
   return parents.reduce((sum,id)=>sum+ids.indexOf(id),0)/parents.length;
 }
 
@@ -73,10 +75,11 @@ function fitFan(group,center,sweep,spacing) {
   allocate(group,center,step,1);
 }
 
-function rootGroups(children=[],central,edges) {
+function rootGroups(children=[],central,index) {
   const ancestors=[],descendants=[];
+  const edgesById=index.edgesById;
   for(const n of children){
-    const edge=edges.find(e=>e.id===n.data.ref);
+    const edge=edgesById?edgesById.get(n.data.ref):index.edges.find(e=>e.id===n.data.ref);
     (central.has(edge.data.child)?ancestors:descendants).push(n);
   }
   return [ancestors,descendants];
@@ -90,20 +93,28 @@ function placeMembers(n,radius) {
   });
 }
 
-function fits(members,others) {
-  return members.every(a=>others.every(b=>Math.hypot(a.x-b.x,a.y-b.y)>=(a.card.width+b.card.width)/2+64));
+function fitsAtRadius(n,radius,grid) {
+  const members=n.data.members;
+  const offsets=memberAngles(members,radius);
+  for(let i=0;i<members.length;i++){
+    const angle=n.angle+offsets[i];
+    const x=Math.sin(angle)*radius,y=-Math.cos(angle)*radius;
+    if(grid.hasCollision(x,y,members[i].card.width*0.5,n))return false;
+  }
+  return true;
 }
 
-function compactGroup(n,groups,spacing) {
+function compactGroup(n,grid,entriesByGroup,spacing) {
   const crowded=n.radius/n.depth>2*spacing;
   const retained=crowded?(n.packed?0.58:0.8):0.96;
   const min=Math.max(n.parent.placed[0].radius+spacing,n.radius*retained);
   if(min>=n.radius)return;
-  const others=groups.filter(group=>group!==n).flatMap(group=>group.placed);
   for(let radius=min;radius<n.radius;radius+=32){
+    if(!fitsAtRadius(n,radius,grid))continue;
     const members=placeMembers(n,radius);
-    if(!fits(members,others))continue;
     n.placed=members;
+    const entries=entriesByGroup.get(n);
+    for(let i=0;i<members.length;i++)grid.update(entries[i],members[i].x,members[i].y);
     break;
   }
 }
@@ -111,11 +122,20 @@ function compactGroup(n,groups,spacing) {
 function compactBranches(tree,spacing,packedBranches) {
   const groups=tree.descendants(),branches=groups.slice(1);
   tree.placed=tree.data.members.map(p=>({...p,radius:0,sector:[-Math.PI,Math.PI]}));
+  let maxR=0;
+  for(const p of tree.placed){const r=p.card.width*0.5;if(r>maxR)maxR=r;}
   for(const n of branches){
     n.packed=packedBranches.has(n.data.branch);
     n.placed=placeMembers(n,n.radius);
+    for(const p of n.placed){const r=p.card.width*0.5;if(r>maxR)maxR=r;}
   }
-  for(const n of branches)compactGroup(n,groups,spacing);
+  const grid=createCircleGrid(GAP,maxR,0);
+  const entriesByGroup=new Map();
+  for(const g of groups){
+    const entries=g.placed.map(p=>grid.insert(p.x,p.y,p.card.width*0.5,g));
+    entriesByGroup.set(g,entries);
+  }
+  for(const n of branches)compactGroup(n,grid,entriesByGroup,spacing);
   return groups.flatMap(n=>n.placed);
 }
 
@@ -146,7 +166,7 @@ export function sectorLayout(root,index,blocks,start,d3,measure,fullName) {
   const centralMembers=tree.data.members;
   if(centralMembers.length===2)centralMembers.sort((a,b)=>a.id===start?-1:b.id===start?1:0);
   for(const n of tree.descendants())n.children?.sort((a,b)=>attachment(a,n.data.members,index)-attachment(b,n.data.members,index));
-  const [ancestors,descendants]=rootGroups(tree.children,central,index.edges);
+  const [ancestors,descendants]=rootGroups(tree.children,central,index);
   const {spacing,step,packedBranches,packedAncestors}=fitRootFans(tree,centralMembers,ancestors,descendants);
   const nodes=compactBranches(tree,spacing,packedBranches);
   return {nodes,step,packedAncestors};
