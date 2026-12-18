@@ -1,4 +1,4 @@
-import * as d3 from '../vendor/d3-7.9.0.esm.min.js';
+import * as d3 from '../vendor/d3-custom-7.9.0.esm.min.js';
 import {fromRows,relatives,lifespan} from '../tree.js';
 import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';

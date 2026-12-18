@@ -1086,19 +1086,46 @@ test('json API responses include x-content-type-options nosniff and default no-s
   }
 });
 
-test('static assets define security headers and vendor D3 locally', () => {
+test('static assets define security headers, immutable vendor caching, and tree-shaken D3 subset', async () => {
   const headers = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8');
   assert.match(headers, /^\s*Content-Security-Policy:\s*.+$/m);
   assert.match(headers, /^\s*X-Content-Type-Options:\s*nosniff$/m);
   assert.match(headers, /^\s*Referrer-Policy:\s*no-referrer$/m);
   assert.match(headers, /^\s*X-Frame-Options:\s*DENY$/m);
+  assert.match(headers, /^\/vendor\/\*\r?\n\s+Cache-Control:\s*public, max-age=31536000, immutable$/m);
 
   const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   const mapJs = readFileSync(new URL('../public/family-map/map.js', import.meta.url), 'utf8');
   assert.doesNotMatch(appJs, /cdn\.jsdelivr\.net/);
   assert.doesNotMatch(mapJs, /cdn\.jsdelivr\.net/);
-  assert.match(appJs, /import \* as d3 from '\.\/vendor\/d3-7\.9\.0\.esm\.min\.js';/);
-  assert.match(mapJs, /import \* as d3 from '\.\.\/vendor\/d3-7\.9\.0\.esm\.min\.js';/);
-  assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.esm.min.js', import.meta.url)), true);
+  assert.match(appJs, /import \* as d3 from '\.\/vendor\/d3-custom-7\.9\.0\.esm\.min\.js';/);
+  assert.match(mapJs, /import \* as d3 from '\.\.\/vendor\/d3-custom-7\.9\.0\.esm\.min\.js';/);
+
+  const d3SubsetUrl = new URL('../public/vendor/d3-custom-7.9.0.esm.min.js', import.meta.url);
+  assert.equal(existsSync(d3SubsetUrl), true);
   assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.LICENSE.txt', import.meta.url)), true);
+  assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.esm.min.js', import.meta.url)), false);
+
+  const rawBytes = readFileSync(d3SubsetUrl).byteLength;
+  assert.ok(rawBytes < 100_000, `expected tree-shaken D3 subset under 100 KiB, got ${rawBytes} bytes`);
+
+  const d3 = await import(d3SubsetUrl.href);
+  assert.deepEqual(Object.keys(d3).sort(), [
+    'create',
+    'drag',
+    'easeCubicInOut',
+    'forceCollide',
+    'forceLink',
+    'forceManyBody',
+    'forceSimulation',
+    'forceX',
+    'forceY',
+    'hierarchy',
+    'select',
+    'transition',
+    'zoom',
+    'zoomIdentity',
+    'zoomTransform',
+  ]);
+  assert.equal(typeof d3.select({}).transition, 'function', 'd3-transition must register selection.prototype.transition');
 });
