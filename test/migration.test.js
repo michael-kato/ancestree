@@ -7,6 +7,7 @@ import * as S from '../store.js';
 
 const migration = readFileSync(new URL('../migrations/0003_shared_tree.sql', import.meta.url), 'utf8');
 const commentSeqMigration = readFileSync(new URL('../migrations/0004_comment_seq.sql', import.meta.url), 'utf8');
+const dataHashMigration = readFileSync(new URL('../migrations/0005_entity_data_hash.sql', import.meta.url), 'utf8');
 
 test('migration combines trees without losing people, revisions, comments or stored media', async () => {
   const db = database({ legacy: true }), sql = db.sqlite;
@@ -61,6 +62,14 @@ test('migration combines trees without losing people, revisions, comments or sto
   }
   sql.exec(commentSeqMigration);
   assert.deepEqual({ ...(await S.sharedTree(db)) }, { id: 'human', seq: 8, comment_seq: 8 });
+  sql.exec(dataHashMigration);
+  const cols = sql.prepare('PRAGMA table_info(entity)').all();
+  const dataHashCol = cols.find((c) => c.name === 'data_hash');
+  assert.ok(dataHashCol, 'entity table must include data_hash column after 0005');
+  assert.equal(dataHashCol.notnull, 0, 'data_hash must be nullable for legacy rows');
+  const hydrated = await S.entityRows(db, 'human');
+  assert.equal(hydrated.length, 6);
+  assert.equal(hydrated.every((r) => r.data_hash === null && typeof r.data === 'string'), true);
 });
 
 test('migration 0004 backfills comment_seq independently of tree.seq', async () => {
@@ -77,4 +86,7 @@ test('migration 0004 backfills comment_seq independently of tree.seq', async () 
 test('migration works on an empty installation', () => {
   const db = database();
   assert.deepEqual({ ...db.sqlite.prepare('SELECT * FROM tree').get() }, { id: 'human', seq: 0, created_at: 0, comment_seq: 0 });
+  const dataHashCol = db.sqlite.prepare('PRAGMA table_info(entity)').all().find((c) => c.name === 'data_hash');
+  assert.ok(dataHashCol, 'empty installation includes nullable data_hash column on entity');
+  assert.equal(dataHashCol.notnull, 0);
 });

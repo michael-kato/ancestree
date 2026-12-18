@@ -2,6 +2,20 @@
 
 const parse = (row) => (row ? { ...row, data: JSON.parse(row.data) } : row);
 
+// Fast synchronous 128-bit fingerprint of serialized entity JSON so no-op detection
+// matches JSON.stringify equality without retaining large person notes in memory.
+export function hashDataString(s) {
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9, h3 = 0x85ebca6b, h4 = 0xc2b2ae35;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    h3 = Math.imul((h3 << 5) - h3 + c, 0xc2b2ae35);
+    h4 = Math.imul(h4 ^ (c * 31 + i), 0x27d4eb2d);
+  }
+  return `${s.length}:${h1 >>> 0}:${h2 >>> 0}:${h3 >>> 0}:${h4 >>> 0}`;
+}
+
 // Users, logins, sessions
 
 export async function recentLogins(db, email, since) {
@@ -70,8 +84,26 @@ export async function liveEntitiesRaw(db, treeId, { stripNotes = false } = {}) {
   return results;
 }
 
+const ENTITY_HYDRATION_SQL = [
+  'SELECT id, kind, rev, deleted, created_by,',
+  'CASE WHEN deleted = 0 THEN data_hash END AS data_hash,',
+  'CASE WHEN deleted = 0 AND data_hash IS NULL THEN data END AS data,',
+  "CASE WHEN kind = 'person' THEN json_extract(data, '$.locked') END AS locked,",
+  "CASE WHEN kind = 'person' THEN json_extract(data, '$.given') END AS given,",
+  "CASE WHEN kind = 'person' THEN json_extract(data, '$.nickname') END AS nickname,",
+  "CASE WHEN kind = 'person' THEN json_extract(data, '$.surname') END AS surname,",
+  "CASE WHEN kind = 'parent' THEN json_extract(data, '$.parent') END AS parent,",
+  "CASE WHEN kind = 'parent' THEN json_extract(data, '$.child') END AS child,",
+  "CASE WHEN kind != 'person' THEN json_extract(data, '$.type') END AS type,",
+  "CASE WHEN kind = 'partner' THEN json_extract(data, '$.a') END AS a,",
+  "CASE WHEN kind = 'partner' THEN json_extract(data, '$.b') END AS b,",
+  "CASE WHEN kind = 'partner' THEN json_extract(data, '$.from') END AS partner_from,",
+  "CASE WHEN kind = 'partner' THEN json_extract(data, '$.to') END AS partner_to",
+  'FROM entity WHERE tree_id = ?',
+].join(' ');
+
 export async function entityRows(db, treeId) {
-  const { results } = await db.prepare('SELECT id, kind, rev, data, deleted, created_by FROM entity WHERE tree_id = ?').bind(treeId).all();
+  const { results } = await db.prepare(ENTITY_HYDRATION_SQL).bind(treeId).all();
   return results;
 }
 
@@ -128,6 +160,7 @@ export async function writeChangeset(db, treeId, expectedSeq, userId, message, r
     ];
   for (const r of revs) {
     const data = typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+    const dataHash = hashDataString(data);
     if (attributeOnly) {
       const expectedRev = r.rev - 1;
       stmts.push(
@@ -136,17 +169,17 @@ export async function writeChangeset(db, treeId, expectedSeq, userId, message, r
            VALUES (?1, ?2, ?3, (SELECT t.seq FROM tree t JOIN entity e ON e.tree_id = t.id WHERE t.id = ?1 AND e.id = ?2 AND e.rev = ?4 AND e.kind = 'person' AND e.deleted = 0), ?5, ?6, ?7)`,
         ).bind(treeId, r.entity_id, r.rev, expectedRev, r.kind, data, r.deleted),
         db.prepare(
-          'UPDATE entity SET rev = ?1, data = ?2, deleted = ?3, seq = (SELECT seq FROM tree WHERE id = ?4) WHERE tree_id = ?4 AND id = ?5 AND rev = ?6',
-        ).bind(r.rev, data, r.deleted, treeId, r.entity_id, expectedRev),
+          'UPDATE entity SET rev = ?1, data = ?2, data_hash = ?3, deleted = ?4, seq = (SELECT seq FROM tree WHERE id = ?5) WHERE tree_id = ?5 AND id = ?6 AND rev = ?7',
+        ).bind(r.rev, data, dataHash, r.deleted, treeId, r.entity_id, expectedRev),
       );
     } else {
       stmts.push(
         db.prepare('INSERT INTO revision (tree_id, entity_id, rev, seq, kind, data, deleted) VALUES (?, ?, ?, ?, ?, ?, ?)')
           .bind(treeId, r.entity_id, r.rev, seq, r.kind, data, r.deleted),
         db.prepare(
-          `INSERT INTO entity (tree_id, id, kind, rev, data, deleted, created_seq, seq, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
-           ON CONFLICT (tree_id, id) DO UPDATE SET rev = excluded.rev, data = excluded.data, deleted = excluded.deleted, seq = excluded.seq`,
-        ).bind(treeId, r.entity_id, r.kind, r.rev, data, r.deleted, seq, r.created_by),
+          `INSERT INTO entity (tree_id, id, kind, rev, data, data_hash, deleted, created_seq, seq, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
+           ON CONFLICT (tree_id, id) DO UPDATE SET rev = excluded.rev, data = excluded.data, data_hash = excluded.data_hash, deleted = excluded.deleted, seq = excluded.seq`,
+        ).bind(treeId, r.entity_id, r.kind, r.rev, data, dataHash, r.deleted, seq, r.created_by),
       );
     }
   }

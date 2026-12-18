@@ -272,3 +272,78 @@ test('writeChangeset accepts raw JSON strings in r.data without double-encoding'
   assert.equal(parsed.given, 'Ada');
   assert.equal(parsed.notes, 'Preserved raw JSON');
 });
+
+test('writeChangeset persists data_hash and entityRows projects slim hydration metadata', async () => {
+  const db = database();
+  await register(db, 'alice');
+  const create = T.validate(T.emptyState(), [
+    { id: 'p1', kind: 'person', base_rev: 0, data: { given: 'Ada', nickname: 'A', surname: 'Lovelace', notes: 'Secret bio', birth: '1815-12-10', locked: true } },
+    { id: 'p2', kind: 'person', base_rev: 0, data: { given: 'Charles', surname: 'Babbage', notes: 'Deleted notes' } },
+    { id: 'e1', kind: 'parent', base_rev: 0, data: { parent: 'p1', child: 'p2', type: 'birth' } },
+    { id: 'm1', kind: 'partner', base_rev: 0, data: { a: 'p1', b: 'p2', type: 'married', from: '1835', to: '1852' } },
+  ], 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 0, 'alice', 'Create', create, 1), 1);
+
+  // Attribute-only update also persists updated data_hash.
+  const snap1 = T.fromRows(1, await S.entities(db, 'human'));
+  const attrEdit = T.validate(snap1, [
+    { id: 'p1', base_rev: 1, data: { ...snap1.entities.get('p1').data, notes: 'Updated bio' } },
+  ], 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 1, 'alice', 'Update notes', attrEdit, 2, { attributeOnly: true }), 2);
+
+  // Soft-delete p2 and its edges.
+  const snap2 = T.fromRows(2, await S.entities(db, 'human'));
+  const del = T.validate(snap2, T.deleteOps(snap2, 'p2'), 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 2, 'alice', 'Delete p2', del, 3), 3);
+
+  // Insert a legacy live row with NULL data_hash.
+  const legacyData = JSON.stringify(T.clean('person', { given: 'Legacy', surname: 'Row', notes: 'Legacy notes' }));
+  db.sqlite.prepare(
+    'INSERT INTO entity (tree_id, id, kind, rev, data, data_hash, deleted, created_seq, seq, created_by) VALUES (?, ?, ?, ?, ?, NULL, 0, 1, 1, ?)',
+  ).run('human', 'p_legacy', 'person', 1, legacyData, 'alice');
+
+  const rows = await S.entityRows(db, 'human');
+  const byId = new Map(rows.map((r) => [r.id, r]));
+
+  // Live hashed person: has data_hash and projected fields, omits data and notes.
+  const p1 = byId.get('p1');
+  assert.equal(p1.data, null);
+  assert.equal(p1.data_hash, S.hashDataString(JSON.stringify(attrEdit[0].data)));
+  assert.equal(p1.given, 'Ada');
+  assert.equal(p1.nickname, 'A');
+  assert.equal(p1.surname, 'Lovelace');
+  assert.equal(Boolean(p1.locked), true);
+  assert.equal('notes' in p1, false);
+
+  // Soft-deleted person & edges: omit both data and data_hash, retain projected metadata.
+  const p2 = byId.get('p2');
+  assert.equal(p2.deleted, 1);
+  assert.equal(p2.data, null);
+  assert.equal(p2.data_hash, null);
+  assert.equal(p2.given, 'Charles');
+  assert.equal(p2.surname, 'Babbage');
+
+  const e1 = byId.get('e1');
+  assert.equal(e1.deleted, 1);
+  assert.equal(e1.data, null);
+  assert.equal(e1.data_hash, null);
+  assert.equal(e1.parent, 'p1');
+  assert.equal(e1.child, 'p2');
+  assert.equal(e1.type, 'birth');
+
+  const m1 = byId.get('m1');
+  assert.equal(m1.deleted, 1);
+  assert.equal(m1.data, null);
+  assert.equal(m1.data_hash, null);
+  assert.equal(m1.a, 'p1');
+  assert.equal(m1.b, 'p2');
+  assert.equal(m1.type, 'married');
+  assert.equal(m1.partner_from, '1835');
+  assert.equal(m1.partner_to, '1852');
+
+  // Legacy live row with NULL data_hash: includes fallback data for hydration.
+  const legacy = byId.get('p_legacy');
+  assert.equal(legacy.deleted, 0);
+  assert.equal(legacy.data_hash, null);
+  assert.equal(legacy.data, legacyData);
+});

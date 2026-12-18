@@ -729,3 +729,132 @@ test('deleting a person missing from D1 invalidates index and returns HTTP 409 C
   assert.match(body.error, /p2 was changed by someone else/);
   assert.equal(coordinator().index, null, 'missing deleted person must invalidate cached index');
 });
+
+test('slim hydration skips JSON.parse for hashed live rows and all soft-deleted rows while preserving validation parity', async () => {
+  const { db, env, request, coordinator } = await setupWithDO();
+  const bigNotes = 'Bio '.repeat(500);
+
+  // Seed live person, locked person, partner edge, and a soft-deleted locked person.
+  assert.equal((await request('/tree/changesets', {
+    user: 'alice',
+    method: 'POST',
+    body: {
+      ops: [
+        { id: 'p1', kind: 'person', base_rev: 0, data: { given: 'Ada', surname: 'Lovelace', notes: bigNotes } },
+        { id: 'p2', kind: 'person', base_rev: 0, data: { given: 'Charles', surname: 'Babbage', locked: true, notes: bigNotes } },
+        { id: 'm1', kind: 'partner', base_rev: 0, data: { a: 'p1', b: 'p2', type: 'married', from: '1840' } },
+      ],
+    },
+  })).status, 201);
+
+  assert.equal((await request('/tree/changesets', {
+    user: 'alice',
+    method: 'POST',
+    body: {
+      ops: [
+        { id: 'p2', base_rev: 1, deleted: true },
+        { id: 'm1', base_rev: 1, deleted: true },
+      ],
+    },
+  })).status, 201);
+
+  // Hydrate a fresh coordinator from slim SQLite rows and verify zero JSON.parse calls occur.
+  const rows = await S.entityRows(db, 'human');
+  assert.equal(rows.every((r) => r.data === null), true, 'all hashed live and deleted rows should omit raw JSON data');
+
+  const origParse = JSON.parse;
+  let parseCalls = 0;
+  JSON.parse = (...args) => {
+    parseCalls++;
+    return origParse(...args);
+  };
+  let hydrated;
+  try {
+    hydrated = ValidationIndex.fromRows(2, rows);
+  } finally {
+    JSON.parse = origParse;
+  }
+  assert.equal(parseCalls, 0, 'fromRows must not call JSON.parse when data_hash is present or row is deleted');
+  assert.equal(hydrated.entities.get('p2').dataHash, null, 'deleted row must not compute dataHash');
+  assert.equal(hydrated.entities.get('m1').dataHash, null, 'deleted edge must not compute dataHash');
+
+  // Verify cold-start coordinator still enforces no-op detection (via persisted data_hash),
+  // conflict display names, deleted locked-person access checks, and tombstone restores.
+  env.TREE_COORDINATOR.instances.clear();
+  const noop = await request('/tree/changesets', {
+    user: 'bob',
+    method: 'POST',
+    body: { ops: [{ id: 'p1', base_rev: 1, data: { given: 'Ada', surname: 'Lovelace', notes: bigNotes } }] },
+  });
+  assert.equal(noop.status, 400);
+  assert.equal((await noop.json()).error, 'Nothing changed');
+
+  const notesEdit = await request('/tree/changesets', {
+    user: 'bob',
+    method: 'POST',
+    body: { ops: [{ id: 'p1', base_rev: 1, data: { given: 'Ada', surname: 'Lovelace', notes: `${bigNotes}!` } }] },
+  });
+  assert.equal(notesEdit.status, 201);
+
+  const staleConflict = await request('/tree/changesets', {
+    user: 'bob',
+    method: 'POST',
+    body: { ops: [{ id: 'p1', base_rev: 1, data: { given: 'Stale' } }] },
+  });
+  assert.equal(staleConflict.status, 409);
+  assert.match((await staleConflict.json()).error, /Ada Lovelace/);
+
+  const forbiddenRestore = await request('/tree/changesets', {
+    user: 'bob',
+    method: 'POST',
+    body: { ops: [{ id: 'p2', base_rev: 2, data: { given: 'Charles', surname: 'Babbage', locked: true } }] },
+  });
+  assert.equal(forbiddenRestore.status, 403);
+
+  const creatorRestore = await request('/tree/changesets', {
+    user: 'alice',
+    method: 'POST',
+    body: { ops: [{ id: 'p2', base_rev: 2, data: { given: 'Charles', surname: 'Babbage', locked: false } }] },
+  });
+  assert.equal(creatorRestore.status, 201);
+  assert.equal(coordinator().index.entities.get('p1').given, 'Ada');
+});
+
+test('legacy live rows with NULL data_hash fall back to JSON.parse hashing and backfill on subsequent writes', async () => {
+  const { db, request } = await setupWithDO();
+
+  // Simulate a pre-0005 / 0003_shared_tree.sql row with non-canonical key order and NULL data_hash,
+  // plus a canonical live row with NULL data_hash.
+  const canonicalData = JSON.stringify(T.clean('person', { given: 'Grace', surname: 'Hopper', notes: 'Compiler pioneer' }));
+  const reorderedData = '{"surname":"Turing","given":"Alan","nickname":"","birth_place":"","notes":"Legacy key order","sex":"","birth":"","death":"","photo":"","locked":false}';
+  db.sqlite.prepare(
+    'INSERT INTO entity (tree_id, id, kind, rev, data, data_hash, deleted, created_seq, seq, created_by) VALUES (?, ?, ?, ?, ?, NULL, 0, 1, 1, ?)',
+  ).run('human', 'p_canon', 'person', 1, canonicalData, 'alice');
+  db.sqlite.prepare(
+    'INSERT INTO entity (tree_id, id, kind, rev, data, data_hash, deleted, created_seq, seq, created_by) VALUES (?, ?, ?, ?, ?, NULL, 0, 1, 1, ?)',
+  ).run('human', 'p_reordered', 'person', 1, reorderedData, 'alice');
+  db.sqlite.prepare("UPDATE tree SET seq = 1 WHERE id = 'human'").run();
+
+  // Exact no-op on canonical legacy row must be detected via fallback hash.
+  const noop = await request('/tree/changesets', {
+    user: 'bob',
+    method: 'POST',
+    body: { ops: [{ id: 'p_canon', base_rev: 1, data: { given: 'Grace', surname: 'Hopper', notes: 'Compiler pioneer' } }] },
+  });
+  assert.equal(noop.status, 400);
+  assert.equal((await noop.json()).error, 'Nothing changed');
+
+  // Reordered legacy row (from 0003 json_set) differs in key order from clean(), matching pre-existing JSON.parse -> hashData behavior.
+  const rewrite = await request('/tree/changesets', {
+    user: 'bob',
+    method: 'POST',
+    body: { ops: [{ id: 'p_reordered', base_rev: 1, data: { given: 'Alan', surname: 'Turing', notes: 'Legacy key order' } }] },
+  });
+  assert.equal(rewrite.status, 201);
+
+  // Subsequent write persists data_hash so future slim hydration omits raw data for p_reordered.
+  const rowsAfter = await S.entityRows(db, 'human');
+  const updated = rowsAfter.find((r) => r.id === 'p_reordered');
+  assert.ok(updated.data_hash, 'subsequent write must persist data_hash');
+  assert.equal(updated.data, null, 'hydrated row should omit data once data_hash is persisted');
+});
