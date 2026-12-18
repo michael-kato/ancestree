@@ -170,7 +170,7 @@ function buildObstacleGrid(graph, pos) {
     const o = {
       id: p.id, card, cx, cy, r, rClear, rClearSq: rClear * rClear,
       minX: cx - rClear, maxX: cx + rClear, minY: cy - rClear, maxY: cy + rClear,
-      stamp: 0,
+      stamp: 0, blockerStamp: 0,
     };
     obstacles.push(o);
     if (o.minX < minX) minX = o.minX;
@@ -181,10 +181,12 @@ function buildObstacleGrid(graph, pos) {
   }
   const avgSize = obstacles.length ? totalSize / obstacles.length : 256;
   const cellSize = Math.max(128, Math.min(512, Math.ceil(avgSize)));
-  const cells = new Map();
   const gridW = obstacles.length ? Math.floor((maxX - minX) / cellSize) + 1 : 0;
   const gridH = obstacles.length ? Math.floor((maxY - minY) / cellSize) + 1 : 0;
   const stride = gridW + 1;
+  const useFlat = gridW * gridH <= 65536;
+  const flatCells = useFlat ? new Array(gridH * stride) : null;
+  const mapCells = useFlat ? null : new Map();
   for (const o of obstacles) {
     const x0 = Math.floor((o.minX - minX) / cellSize);
     const x1 = Math.floor((o.maxX - minX) / cellSize);
@@ -194,26 +196,42 @@ function buildObstacleGrid(graph, pos) {
       const row = gy * stride;
       for (let gx = x0; gx <= x1; gx++) {
         const key = row + gx;
-        let bucket = cells.get(key);
-        if (!bucket) { bucket = []; cells.set(key, bucket); }
+        let bucket = useFlat ? flatCells[key] : mapCells.get(key);
+        if (!bucket) {
+          bucket = [];
+          if (useFlat) flatCells[key] = bucket;
+          else mapCells.set(key, bucket);
+        }
         bucket.push(o);
       }
     }
   }
   let queryStamp = 0;
+  let blockerStampCounter = 0;
 
-  function clipSegment(ax, ay, bx, by) {
-    const dx = bx - ax, dy = by - ay;
-    let t0 = 0, t1 = 1;
-    const clip = (p, q) => {
-      if (p === 0) return q >= 0;
-      const r = q / p;
-      if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
-      else { if (r < t0) return false; if (r < t1) t1 = r; }
-      return true;
-    };
-    if (!clip(-dx, ax - minX) || !clip(dx, maxX - ax) || !clip(-dy, ay - minY) || !clip(dy, maxY - ay)) return null;
-    return [ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy];
+  function nextBlockerStamp() {
+    return ++blockerStampCounter;
+  }
+
+  function findPointBlocker(x, y, selfId) {
+    if (!obstacles.length || x < minX || x > maxX || y < minY || y > maxY) return null;
+    const gx = Math.floor((x - minX) / cellSize);
+    const gy = Math.floor((y - minY) / cellSize);
+    if (gx < 0 || gx >= gridW || gy < 0 || gy >= gridH) return null;
+    const key = gy * stride + gx;
+    const bucket = useFlat ? flatCells[key] : mapCells.get(key);
+    if (!bucket) return null;
+    for (let i = 0; i < bucket.length; i++) {
+      const o = bucket[i];
+      if (o.id === selfId) continue;
+      const dx = o.cx - x, dy = o.cy - y;
+      if (dx * dx + dy * dy < o.rClearSq) return o;
+    }
+    return null;
+  }
+
+  function isPointBlocked(x, y, selfId) {
+    return findPointBlocker(x, y, selfId) !== null;
   }
 
   function querySegment(ax, ay, bx, by, selfId, blockers, out) {
@@ -222,13 +240,14 @@ function buildObstacleGrid(graph, pos) {
     const sMinY = ay < by ? ay : by, sMaxY = ay < by ? by : ay;
     if (sMaxX < minX || sMinX > maxX || sMaxY < minY || sMinY > maxY) return;
     const stamp = ++queryStamp;
-    const checkBucket = (bucket) => {
+    const checkBucket = (key) => {
+      const bucket = useFlat ? flatCells[key] : mapCells.get(key);
       if (!bucket) return;
       for (let i = 0; i < bucket.length; i++) {
         const o = bucket[i];
         if (o.stamp === stamp) continue;
         o.stamp = stamp;
-        if (o.id === selfId || blockers.has(o)) continue;
+        if (o.id === selfId || (blockers && blockers.has(o))) continue;
         if (o.maxX < sMinX || o.minX > sMaxX || o.maxY < sMinY || o.minY > sMaxY) continue;
         if (hitsObstacle(ax, ay, bx, by, o)) out.push(o);
       }
@@ -240,13 +259,30 @@ function buildObstacleGrid(graph, pos) {
     if ((x1 - x0 + 1) * (y1 - y0 + 1) <= 16) {
       for (let gy = y0; gy <= y1; gy++) {
         const row = gy * stride;
-        for (let gx = x0; gx <= x1; gx++) checkBucket(cells.get(row + gx));
+        for (let gx = x0; gx <= x1; gx++) checkBucket(row + gx);
       }
       return;
     }
-    const clipped = clipSegment(ax, ay, bx, by);
-    if (!clipped) return;
-    const [cx0, cy0, cx1, cy1] = clipped;
+    const segDx = bx - ax, segDy = by - ay;
+    let t0 = 0, t1 = 1;
+    if (segDx === 0) { if (ax < minX || ax > maxX) return; }
+    else {
+      let r1 = (minX - ax) / segDx, r2 = (maxX - ax) / segDx;
+      if (r1 > r2) { const tmp = r1; r1 = r2; r2 = tmp; }
+      if (r1 > t0) t0 = r1;
+      if (r2 < t1) t1 = r2;
+      if (t0 > t1) return;
+    }
+    if (segDy === 0) { if (ay < minY || ay > maxY) return; }
+    else {
+      let r1 = (minY - ay) / segDy, r2 = (maxY - ay) / segDy;
+      if (r1 > r2) { const tmp = r1; r1 = r2; r2 = tmp; }
+      if (r1 > t0) t0 = r1;
+      if (r2 < t1) t1 = r2;
+      if (t0 > t1) return;
+    }
+    const cx0 = ax + t0 * segDx, cy0 = ay + t0 * segDy;
+    const cx1 = ax + t1 * segDx, cy1 = ay + t1 * segDy;
     let gx = Math.max(0, Math.min(gridW - 1, Math.floor((cx0 - minX) / cellSize)));
     let gy = Math.max(0, Math.min(gridH - 1, Math.floor((cy0 - minY) / cellSize)));
     const endGx = Math.max(0, Math.min(gridW - 1, Math.floor((cx1 - minX) / cellSize)));
@@ -259,124 +295,384 @@ function buildObstacleGrid(graph, pos) {
     let tMaxX = stepX > 0 ? ((minX + (gx + 1) * cellSize) - cx0) / dx : stepX < 0 ? ((minX + gx * cellSize) - cx0) / dx : Infinity;
     let tMaxY = stepY > 0 ? ((minY + (gy + 1) * cellSize) - cy0) / dy : stepY < 0 ? ((minY + gy * cellSize) - cy0) / dy : Infinity;
     const maxSteps = (Math.abs(endGx - gx) + Math.abs(endGy - gy)) + 2;
-    checkBucket(cells.get(gy * stride + gx));
+    checkBucket(gy * stride + gx);
     for (let step = 0; step < maxSteps && (gx !== endGx || gy !== endGy); step++) {
       if (tMaxX < tMaxY) {
         gx += stepX;
         tMaxX += tDeltaX;
-        checkBucket(cells.get(gy * stride + gx));
+        checkBucket(gy * stride + gx);
       } else if (tMaxY < tMaxX) {
         gy += stepY;
         tMaxY += tDeltaY;
-        checkBucket(cells.get(gy * stride + gx));
+        checkBucket(gy * stride + gx);
       } else {
-        checkBucket(cells.get(gy * stride + (gx + stepX)));
-        checkBucket(cells.get((gy + stepY) * stride + gx));
+        checkBucket(gy * stride + (gx + stepX));
+        checkBucket((gy + stepY) * stride + gx);
         gx += stepX;
         gy += stepY;
         tMaxX += tDeltaX;
         tMaxY += tDeltaY;
-        checkBucket(cells.get(gy * stride + gx));
+        checkBucket(gy * stride + gx);
       }
     }
   }
 
-  return { querySegment };
-}
-
-function heapPush(heap, dist, node) {
-  let i = heap.length;
-  heap.push(node);
-  while (i > 0) {
-    const parent = (i - 1) >> 1;
-    if (dist[heap[parent]] <= dist[node]) break;
-    heap[i] = heap[parent];
-    i = parent;
-  }
-  heap[i] = node;
-}
-
-function heapPop(heap, dist) {
-  const top = heap[0];
-  const last = heap.pop();
-  if (heap.length) {
-    let i = 0;
-    const n = heap.length;
-    for (;;) {
-      const left = (i << 1) + 1, right = left + 1;
-      let smallest = i;
-      if (left < n && dist[heap[left]] < dist[heap[smallest]]) smallest = left;
-      if (right < n && dist[heap[right]] < dist[heap[smallest]]) smallest = right;
-      if (smallest === i) break;
-      heap[i] = heap[smallest];
-      i = smallest;
+  function scanBucketBlocker(key, stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId) {
+    const bucket = useFlat ? flatCells[key] : mapCells.get(key);
+    if (!bucket) return null;
+    for (let i = 0; i < bucket.length; i++) {
+      const o = bucket[i];
+      if (o.stamp === stamp) continue;
+      o.stamp = stamp;
+      if (o.id === selfId) continue;
+      if (o.maxX < sMinX || o.minX > sMaxX || o.maxY < sMinY || o.minY > sMaxY) continue;
+      let t = ((o.cx - ax) * segDx + (o.cy - ay) * segDy) * invLenSq;
+      if (t < 0) t = 0; else if (t > 1) t = 1;
+      const px = o.cx - ax - t * segDx, py = o.cy - ay - t * segDy;
+      if (px * px + py * py < o.rClearSq) return o;
     }
-    heap[i] = last;
+    return null;
   }
-  return top;
+
+  function findSegmentBlocker(ax, ay, bx, by, selfId) {
+    if (!obstacles.length) return null;
+    const sMinX = ax < bx ? ax : bx, sMaxX = ax < bx ? bx : ax;
+    const sMinY = ay < by ? ay : by, sMaxY = ay < by ? by : ay;
+    if (sMaxX < minX || sMinX > maxX || sMaxY < minY || sMinY > maxY) return null;
+    const stamp = ++queryStamp;
+    const segDx = bx - ax, segDy = by - ay;
+    const lenSq = segDx * segDx + segDy * segDy;
+    const invLenSq = lenSq ? 1 / lenSq : 0;
+    const x0 = Math.max(0, Math.floor((sMinX - minX) / cellSize));
+    const x1 = Math.min(gridW - 1, Math.floor((sMaxX - minX) / cellSize));
+    const y0 = Math.max(0, Math.floor((sMinY - minY) / cellSize));
+    const y1 = Math.min(gridH - 1, Math.floor((sMaxY - minY) / cellSize));
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) <= 16) {
+      for (let gy = y0; gy <= y1; gy++) {
+        const row = gy * stride;
+        for (let gx = x0; gx <= x1; gx++) {
+          const hit = scanBucketBlocker(row + gx, stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    }
+    let t0 = 0, t1 = 1;
+    if (segDx === 0) { if (ax < minX || ax > maxX) return null; }
+    else {
+      let r1 = (minX - ax) / segDx, r2 = (maxX - ax) / segDx;
+      if (r1 > r2) { const tmp = r1; r1 = r2; r2 = tmp; }
+      if (r1 > t0) t0 = r1;
+      if (r2 < t1) t1 = r2;
+      if (t0 > t1) return null;
+    }
+    if (segDy === 0) { if (ay < minY || ay > maxY) return null; }
+    else {
+      let r1 = (minY - ay) / segDy, r2 = (maxY - ay) / segDy;
+      if (r1 > r2) { const tmp = r1; r1 = r2; r2 = tmp; }
+      if (r1 > t0) t0 = r1;
+      if (r2 < t1) t1 = r2;
+      if (t0 > t1) return null;
+    }
+    const cx0 = ax + t0 * segDx, cy0 = ay + t0 * segDy;
+    const cx1 = ax + t1 * segDx, cy1 = ay + t1 * segDy;
+    let gx = Math.max(0, Math.min(gridW - 1, Math.floor((cx0 - minX) / cellSize)));
+    let gy = Math.max(0, Math.min(gridH - 1, Math.floor((cy0 - minY) / cellSize)));
+    const endGx = Math.max(0, Math.min(gridW - 1, Math.floor((cx1 - minX) / cellSize)));
+    const endGy = Math.max(0, Math.min(gridH - 1, Math.floor((cy1 - minY) / cellSize)));
+    const dx = cx1 - cx0, dy = cy1 - cy0;
+    const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+    const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+    const tDeltaX = stepX ? cellSize / Math.abs(dx) : Infinity;
+    const tDeltaY = stepY ? cellSize / Math.abs(dy) : Infinity;
+    let tMaxX = stepX > 0 ? ((minX + (gx + 1) * cellSize) - cx0) / dx : stepX < 0 ? ((minX + gx * cellSize) - cx0) / dx : Infinity;
+    let tMaxY = stepY > 0 ? ((minY + (gy + 1) * cellSize) - cy0) / dy : stepY < 0 ? ((minY + gy * cellSize) - cy0) / dy : Infinity;
+    const maxSteps = (Math.abs(endGx - gx) + Math.abs(endGy - gy)) + 2;
+    let hit = scanBucketBlocker(gy * stride + gx, stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId);
+    if (hit) return hit;
+    for (let step = 0; step < maxSteps && (gx !== endGx || gy !== endGy); step++) {
+      if (tMaxX < tMaxY) {
+        gx += stepX;
+        tMaxX += tDeltaX;
+        hit = scanBucketBlocker(gy * stride + gx, stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId);
+        if (hit) return hit;
+      } else if (tMaxY < tMaxX) {
+        gy += stepY;
+        tMaxY += tDeltaY;
+        hit = scanBucketBlocker(gy * stride + gx, stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId);
+        if (hit) return hit;
+      } else {
+        hit = scanBucketBlocker(gy * stride + (gx + stepX), stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId);
+        if (hit) return hit;
+        hit = scanBucketBlocker((gy + stepY) * stride + gx, stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId);
+        if (hit) return hit;
+        gx += stepX;
+        gy += stepY;
+        tMaxX += tDeltaX;
+        tMaxY += tDeltaY;
+        hit = scanBucketBlocker(gy * stride + gx, stamp, ax, ay, segDx, segDy, invLenSq, sMinX, sMaxX, sMinY, sMaxY, selfId);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  function isSegmentBlocked(ax, ay, bx, by, selfId) {
+    return findSegmentBlocker(ax, ay, bx, by, selfId) !== null;
+  }
+
+  const scratch = createRouteScratch();
+
+  return { querySegment, findPointBlocker, isPointBlocked, findSegmentBlocker, isSegmentBlocked, nextBlockerStamp, scratch };
 }
 
 const COS_PI_12 = Math.cos(Math.PI / 12);
 const RING_COS = Array.from({ length: 12 }, (_, i) => Math.cos(i * Math.PI / 6));
 const RING_SIN = Array.from({ length: 12 }, (_, i) => Math.sin(i * Math.PI / 6));
 
-function shortestRoute(a, b, blockers, offset) {
-  const count = 2 + blockers.length * 12;
-  const px = new Float64Array(count), py = new Float64Array(count);
-  const heuristic = new Float64Array(count);
-  const goalX = b[0], goalY = b[1];
-  px[0] = a[0]; py[0] = a[1];
-  px[1] = goalX; py[1] = goalY;
-  heuristic[0] = Math.hypot(goalX - a[0], goalY - a[1]);
-  heuristic[1] = 0;
-  let k = 2;
-  for (let bi = 0; bi < blockers.length; bi++) {
+function createRouteScratch() {
+  const cap = 64, bCap = 16;
+  return {
+    cap,
+    bCap,
+    px: new Float64Array(cap),
+    py: new Float64Array(cap),
+    heuristic: new Float64Array(cap),
+    vnx: new Float64Array(cap),
+    vny: new Float64Array(cap),
+    owner: new Int32Array(cap),
+    dead: new Uint8Array(cap),
+    distance: new Float64Array(cap),
+    fScore: new Float64Array(cap),
+    previous: new Int32Array(cap),
+    visited: new Uint8Array(cap),
+    vis: new Uint8Array(cap * cap),
+    bRadius: new Float64Array(bCap),
+    bCosTanSq: new Float64Array(bCap),
+    heap: new Int32Array(256),
+  };
+}
+
+function ensureScratchCapacity(rs, count, numBlockers, prevCount, prevBlockers) {
+  if (count > rs.cap) {
+    const oldCap = rs.cap;
+    const newCap = Math.max(count, oldCap * 2);
+    const growF64 = (arr) => { const next = new Float64Array(newCap); next.set(arr.subarray(0, prevCount)); return next; };
+    const growI32 = (arr) => { const next = new Int32Array(newCap); next.set(arr.subarray(0, prevCount)); return next; };
+    const growU8 = (arr) => { const next = new Uint8Array(newCap); next.set(arr.subarray(0, prevCount)); return next; };
+    rs.px = growF64(rs.px);
+    rs.py = growF64(rs.py);
+    rs.heuristic = growF64(rs.heuristic);
+    rs.vnx = growF64(rs.vnx);
+    rs.vny = growF64(rs.vny);
+    rs.owner = growI32(rs.owner);
+    rs.dead = growU8(rs.dead);
+    rs.distance = new Float64Array(newCap);
+    rs.fScore = new Float64Array(newCap);
+    rs.previous = new Int32Array(newCap);
+    rs.visited = new Uint8Array(newCap);
+    const nextVis = new Uint8Array(newCap * newCap);
+    for (let r = 0; r < prevCount; r++) {
+      nextVis.set(rs.vis.subarray(r * oldCap, r * oldCap + prevCount), r * newCap);
+    }
+    rs.vis = nextVis;
+    rs.cap = newCap;
+  }
+  if (numBlockers > rs.bCap) {
+    const newBCap = Math.max(numBlockers, rs.bCap * 2);
+    const growB = (arr) => { const next = new Float64Array(newBCap); next.set(arr.subarray(0, prevBlockers)); return next; };
+    rs.bRadius = growB(rs.bRadius);
+    rs.bCosTanSq = growB(rs.bCosTanSq);
+    rs.bCap = newBCap;
+  }
+}
+
+function shortestRoute(a, b, blockers, offset, grid = null, selfId = null, prevBlockers = 0, discovered = null) {
+  const ax0 = a[0], ay0 = a[1], goalX = b[0], goalY = b[1];
+  const numBlockers = blockers.length;
+  for (let bi = prevBlockers; bi < numBlockers; bi++) {
+    const o = blockers[bi];
+    const adx = o.cx - ax0, ady = o.cy - ay0;
+    if (adx * adx + ady * ady < o.rClearSq) return [a, b];
+    const bdx = o.cx - goalX, bdy = o.cy - goalY;
+    if (bdx * bdx + bdy * bdy < o.rClearSq) return [a, b];
+  }
+  const rs = grid ? grid.scratch : createRouteScratch();
+  const count = 2 + numBlockers * 12;
+  const prevCount = prevBlockers ? 2 + prevBlockers * 12 : 2;
+  ensureScratchCapacity(rs, count, numBlockers, prevCount, prevBlockers);
+
+  const { px, py, heuristic, owner, vnx, vny, dead, bRadius, bCosTanSq, vis, distance, fScore, previous, visited } = rs;
+  const visCap = rs.cap;
+
+  if (prevBlockers === 0) {
+    for (let r = 0; r < count; r++) vis.fill(0, r * visCap, r * visCap + count);
+    px[0] = ax0; py[0] = ay0;
+    px[1] = goalX; py[1] = goalY;
+    heuristic[0] = Math.hypot(goalX - ax0, goalY - ay0);
+    heuristic[1] = 0;
+    owner[0] = -1; owner[1] = -1;
+    dead[0] = 0; dead[1] = 0;
+    if (numBlockers > 0) {
+      vis[1] = 2;
+      vis[visCap] = 2;
+    }
+  } else {
+    for (let r = 0; r < prevCount; r++) vis.fill(0, r * visCap + prevCount, r * visCap + count);
+    for (let r = prevCount; r < count; r++) vis.fill(0, r * visCap, r * visCap + count);
+  }
+
+  let k = prevCount;
+  for (let bi = prevBlockers; bi < numBlockers; bi++) {
     const o = blockers[bi];
     const radius = (o.r + 18 + offset) / COS_PI_12;
+    bRadius[bi] = radius;
+    bCosTanSq[bi] = (1 - o.rClearSq / (radius * radius)) * (1 + 1e-12);
     for (let i = 0; i < 12; i++) {
-      const x = o.cx + RING_COS[i] * radius;
-      const y = o.cy + RING_SIN[i] * radius;
+      const c = RING_COS[i], s = RING_SIN[i];
+      const x = o.cx + c * radius;
+      const y = o.cy + s * radius;
       px[k] = x;
       py[k] = y;
-      heuristic[k] = Math.hypot(goalX - x, goalY - y);
+      vnx[k] = c;
+      vny[k] = s;
+      owner[k] = bi;
+      const hdx = goalX - x, hdy = goalY - y;
+      heuristic[k] = Math.sqrt(hdx * hdx + hdy * hdy);
+      if (grid) {
+        dead[k] = grid.isPointBlocked(x, y, selfId) ? 1 : 0;
+      } else {
+        let isDead = 0;
+        for (let bj = 0; bj < numBlockers; bj++) {
+          if (bj === bi) continue;
+          const ob = blockers[bj];
+          const dx = ob.cx - x, dy = ob.cy - y;
+          if (dx * dx + dy * dy < ob.rClearSq) { isDead = 1; break; }
+        }
+        dead[k] = isDead;
+      }
       k++;
     }
   }
-  const distance = new Float64Array(count).fill(Infinity);
-  const fScore = new Float64Array(count).fill(Infinity);
-  const previous = new Int32Array(count).fill(-1);
-  const visited = new Uint8Array(count);
-  const heap = [];
+
+  distance.fill(Infinity, 0, count);
+  fScore.fill(Infinity, 0, count);
+  previous.fill(-1, 0, count);
+  visited.set(dead.subarray(0, count));
+
+  let heap = rs.heap;
+  let heapLen = 0;
   distance[0] = 0;
   fScore[0] = heuristic[0];
-  heapPush(heap, fScore, 0);
-  while (heap.length) {
-    const current = heapPop(heap, fScore);
+  heap[heapLen++] = 0;
+
+  while (heapLen > 0) {
+    const current = heap[0];
+    const last = heap[--heapLen];
+    if (heapLen > 0) {
+      let i = 0;
+      const lastF = fScore[last];
+      for (;;) {
+        const left = (i << 1) + 1, right = left + 1;
+        let smallest = i;
+        let sf = lastF;
+        if (left < heapLen && fScore[heap[left]] < sf) { smallest = left; sf = fScore[heap[left]]; }
+        if (right < heapLen && fScore[heap[right]] < sf) { smallest = right; }
+        if (smallest === i) break;
+        heap[i] = heap[smallest];
+        i = smallest;
+      }
+      heap[i] = last;
+    }
+
     if (visited[current]) continue;
     if (current === 1) break;
+    if (fScore[current] >= distance[1]) break;
     visited[current] = 1;
+
     const ax = px[current], ay = py[current], baseDist = distance[current];
-    for (let next = 0; next < count; next++) {
+    const curOwner = owner[current];
+    const curNx = curOwner >= 0 ? vnx[current] : 0;
+    const curNy = curOwner >= 0 ? vny[current] : 0;
+    const curR = curOwner >= 0 ? bRadius[curOwner] : 0;
+    const curCosTanSq = curOwner >= 0 ? bCosTanSq[curOwner] : 0;
+    const visRow = current * visCap;
+
+    for (let next = 1; next < count; next++) {
       if (visited[next]) continue;
-      const bx = px[next], by = py[next];
-      const cost = baseDist + Math.hypot(bx - ax, by - ay);
-      if (cost >= distance[next]) continue;
-      const sMinX = ax < bx ? ax : bx, sMaxX = ax < bx ? bx : ax;
-      const sMinY = ay < by ? ay : by, sMaxY = ay < by ? by : ay;
-      let blocked = false;
-      for (let bi = 0; bi < blockers.length; bi++) {
-        const o = blockers[bi];
-        if (o.maxX < sMinX || o.minX > sMaxX || o.maxY < sMinY || o.minY > sMaxY) continue;
-        if (hitsObstacle(ax, ay, bx, by, o)) { blocked = true; break; }
+      const visState = vis[visRow + next];
+      if (visState === 2) continue;
+      const nextOwner = owner[next];
+      if (curOwner >= 0 && curOwner === nextOwner) {
+        const diff = current > next ? current - next : next - current;
+        if (diff !== 1 && diff !== 11) continue;
       }
-      if (blocked) continue;
+      const bx = px[next], by = py[next];
+      const dx = bx - ax, dy = by - ay;
+      const distSq = dx * dx + dy * dy;
+      const bestNext = distance[next];
+      if (bestNext < Infinity) {
+        const maxStep = bestNext - baseDist;
+        if (maxStep <= 0 || distSq >= maxStep * maxStep) continue;
+      }
+      const gLimit = distance[1];
+      if (gLimit < Infinity) {
+        const maxGoalStep = gLimit - baseDist - heuristic[next];
+        if (maxGoalStep <= 0 || distSq >= maxGoalStep * maxGoalStep) continue;
+      }
+      if (curOwner >= 0 && curOwner !== nextOwner) {
+        const dot = curNx * dx + curNy * dy;
+        if (dot < 0 && -dot * curR < distSq && dot * dot > curCosTanSq * distSq) continue;
+      }
+      if (nextOwner >= 0 && curOwner !== nextOwner) {
+        const dot = -(vnx[next] * dx + vny[next] * dy);
+        if (dot < 0 && -dot * bRadius[nextOwner] < distSq && dot * dot > bCosTanSq[nextOwner] * distSq) continue;
+      }
+      if (visState === 0) {
+        let hit = null;
+        if (grid) {
+          hit = grid.findSegmentBlocker(ax, ay, bx, by, selfId);
+        } else {
+          const sMinX = ax < bx ? ax : bx, sMaxX = ax < bx ? bx : ax;
+          const sMinY = ay < by ? ay : by, sMaxY = ay < by ? by : ay;
+          for (let bi = 0; bi < numBlockers; bi++) {
+            const o = blockers[bi];
+            if (o.maxX < sMinX || o.minX > sMaxX || o.maxY < sMinY || o.minY > sMaxY) continue;
+            if (hitsObstacle(ax, ay, bx, by, o)) { hit = o; break; }
+          }
+        }
+        if (hit) {
+          vis[visRow + next] = 2;
+          vis[next * visCap + current] = 2;
+          if (discovered) discovered.push(hit);
+          continue;
+        }
+        vis[visRow + next] = 1;
+        vis[next * visCap + current] = 1;
+      }
+      const cost = baseDist + Math.sqrt(distSq);
+      if (cost >= bestNext) continue;
+      const nf = cost + heuristic[next];
+      if (nf >= distance[1]) continue;
       distance[next] = cost;
-      fScore[next] = cost + heuristic[next];
+      fScore[next] = nf;
       previous[next] = current;
-      heapPush(heap, fScore, next);
+      if (heapLen === heap.length) {
+        const nextHeap = new Int32Array(heap.length * 2);
+        nextHeap.set(heap);
+        heap = rs.heap = nextHeap;
+      }
+      let hi = heapLen++;
+      while (hi > 0) {
+        const parent = (hi - 1) >> 1;
+        if (fScore[heap[parent]] <= nf) break;
+        heap[hi] = heap[parent];
+        hi = parent;
+      }
+      heap[hi] = next;
     }
   }
-  if (distance[1] === Infinity) return [a, b];
+  if (distance[1] === Infinity) return null;
   const route = [];
   for (let i = 1; i >= 0; i = previous[i]) route.push([px[i], py[i]]);
   route.reverse();
@@ -384,19 +680,43 @@ function shortestRoute(a, b, blockers, offset) {
 }
 
 function routedPoints(card, hub, grid, selfId, offset) {
-  const start = center(card), blockers = new Set(), blockerList = [];
+  const start = center(card);
+  if (grid.isPointBlocked(start[0], start[1], selfId) || grid.isPointBlocked(hub[0], hub[1], selfId)) {
+    return [circlePort(card, hub), hub];
+  }
+  const blockerList = [];
+  grid.querySegment(start[0], start[1], hub[0], hub[1], selfId, null, blockerList);
+  if (!blockerList.length) {
+    return [circlePort(card, hub), hub];
+  }
+  const bStamp = grid.nextBlockerStamp();
+  for (let i = 0; i < blockerList.length; i++) blockerList[i].blockerStamp = bStamp;
   let points = [start, hub];
+  let prevBlockers = 0;
+  const discovered = [];
   for (let pass = 0; pass < 12; pass++) {
-    const added = [];
-    for (let i = 1; i < points.length; i++) {
-      grid.querySegment(points[i - 1][0], points[i - 1][1], points[i][0], points[i][1], selfId, blockers, added);
+    discovered.length = 0;
+    const route = shortestRoute(start, hub, blockerList, offset, grid, selfId, prevBlockers, discovered);
+    prevBlockers = blockerList.length;
+    if (route) {
+      points = route;
+      break;
     }
-    if (!added.length) break;
-    for (let i = 0; i < added.length; i++) {
-      const o = added[i];
-      if (!blockers.has(o)) { blockers.add(o); blockerList.push(o); }
+    let added = false;
+    for (let i = 0; i < discovered.length; i++) {
+      const o = discovered[i];
+      if (o.blockerStamp !== bStamp) { o.blockerStamp = bStamp; blockerList.push(o); added = true; }
     }
-    points = shortestRoute(start, hub, blockerList, offset);
+    if (!added) {
+      const { px, py, dead } = grid.scratch;
+      const count = 2 + blockerList.length * 12;
+      for (let vi = 2; vi < count; vi++) {
+        if (!dead[vi]) continue;
+        const hit = grid.findPointBlocker(px[vi], py[vi], selfId);
+        if (hit && hit.blockerStamp !== bStamp) { hit.blockerStamp = bStamp; blockerList.push(hit); added = true; }
+      }
+    }
+    if (!added) break;
   }
   points[0] = circlePort(card, points[1]);
   return points;

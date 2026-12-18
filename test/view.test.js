@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import * as V from '../public/view.js';
 import { palette } from '../public/palette.js';
-import { fromRows, relatives } from '../public/tree.js';
+import { familyGraph, fromRows, relatives } from '../public/tree.js';
 const measure = (text) => [...text].length * 8;
 const person = (id) => ({ id,kind:'person',data:{},deleted:0 });
 const parent = (id,a,b,type='birth') => ({ id,kind:'parent',data:{parent:a,child:b,type},deleted:0 });
@@ -192,3 +193,129 @@ test('groupThreadComments preserves order and promotes orphan replies in O(C)', 
   assert.equal(repliesByParent.get('deleted-parent'), undefined);
 });
 
+function hitsClearance(ax, ay, bx, by, card, clearance = 12) {
+  const r = card.width / 2, cx = card.x + r, cy = card.y + card.height / 2;
+  const rClear = r + clearance;
+  const dx = bx - ax, dy = by - ay, lenSq = dx * dx + dy * dy;
+  const t = lenSq ? Math.max(0, Math.min(1, ((cx - ax) * dx + (cy - ay) * dy) / lenSq)) : 0;
+  const px = cx - ax - t * dx, py = cy - ay - t * dy;
+  return px * px + py * py < rClear * rClear;
+}
+
+function expectedCirclePort(card, point) {
+  const ox = card.x + card.width / 2, oy = card.y + card.height / 2;
+  const dx = point[0] - ox, dy = point[1] - oy;
+  const length = Math.hypot(dx, dy) || 1;
+  return [ox + dx / length * card.width / 2, oy + dy / length * card.height / 2];
+}
+
+test('connectionPaths maintains full clearance around multi-blocker clusters and preserves circlePort', () => {
+  const s = state(
+    person('p'), person('c'),
+    person('b1'), person('b2'), person('b3'),
+    parent('pc', 'p', 'c'),
+  );
+  const graph = familyGraph(s);
+  const pos = new Map([
+    ['p', { x: 0, y: 200, width: 140, height: 140 }],
+    ['c', { x: 760, y: 200, width: 140, height: 140 }],
+    ['b1', { x: 260, y: 200, width: 140, height: 140 }],
+    ['b2', { x: 260, y: 20, width: 140, height: 140 }],
+    ['b3', { x: 460, y: 200, width: 140, height: 140 }],
+    ['u:p', { x: 648, y: 268, width: 4, height: 4 }],
+  ]);
+  const paths = V.connectionPaths(s, graph, pos);
+  const leg = paths.find((seg) => seg.id === 'u:p:parent:p');
+  assert.ok(leg && leg.points.length > 2);
+  assert.equal(leg.d, V.roundedPath(leg.points));
+  const port = expectedCirclePort(pos.get('p'), leg.points[1]);
+  assert.ok(Math.hypot(leg.points[0][0] - port[0], leg.points[0][1] - port[1]) < 1e-9);
+  for (let i = 1; i < leg.points.length; i++) {
+    for (const id of ['c', 'b1', 'b2', 'b3']) {
+      assert.equal(
+        hitsClearance(leg.points[i - 1][0], leg.points[i - 1][1], leg.points[i][0], leg.points[i][1], pos.get(id)),
+        false,
+        `segment ${i} violated clearance against ${id}`,
+      );
+    }
+  }
+});
+
+test('connectionPaths short-circuits dead-end enclosed endpoints to the direct fallback path', () => {
+  const rows = [person('p'), person('c'), person('cover'), parent('pc', 'p', 'c')];
+  for (let i = 0; i < 30; i++) rows.push(person(`w${i}`));
+  const s = state(...rows);
+  const graph = familyGraph(s);
+  const pos = new Map([
+    ['p', { x: 0, y: 0, width: 140, height: 140 }],
+    ['c', { x: 1600, y: 0, width: 140, height: 140 }],
+    // Union hub sits strictly inside cover's clearance circle
+    ['cover', { x: 750, y: 0, width: 140, height: 140 }],
+    ['u:p', { x: 818, y: 68, width: 4, height: 4 }],
+  ]);
+  for (let i = 0; i < 30; i++) {
+    pos.set(`w${i}`, { x: 200 + (i % 6) * 200, y: -220 + Math.floor(i / 6) * 200, width: 140, height: 140 });
+  }
+  const t0 = performance.now();
+  const paths = V.connectionPaths(s, graph, pos);
+  const elapsed = performance.now() - t0;
+  const parentLeg = paths.find((seg) => seg.id === 'u:p:parent:p');
+  const childLeg = paths.find((seg) => seg.id === 'u:p:child:c');
+  assert.equal(parentLeg.points.length, 2);
+  assert.equal(childLeg.points.length, 2);
+  const expectedParentPort = expectedCirclePort(pos.get('p'), [820, 70]);
+  assert.ok(Math.hypot(parentLeg.points[0][0] - expectedParentPort[0], parentLeg.points[0][1] - expectedParentPort[1]) < 1e-9);
+  assert.deepEqual(parentLeg.points[1], [820, 70]);
+  assert.ok(elapsed < 50, `Expected dead-end fallback to complete quickly, took ${elapsed.toFixed(2)} ms`);
+});
+
+test('connectionPaths routes a 500-person 25-column grid with full clearance and bounded latency', () => {
+  const rows = [];
+  for (let i = 0; i < 500; i++) {
+    rows.push(person(`p${i}`));
+    if (i > 0) rows.push(parent(`e${i}`, `p${Math.floor((i - 1) / 2)}`, `p${i}`));
+  }
+  const s = state(...rows);
+  const graph = familyGraph(s);
+  const pos = new Map();
+  for (let i = 0; i < 500; i++) {
+    pos.set(`p${i}`, { x: (i % 25) * 280, y: Math.floor(i / 25) * 260, width: 190, height: 190 });
+  }
+  // Warm up JIT once, then measure
+  V.connectionPaths(s, graph, pos);
+  const t0 = performance.now();
+  const paths = V.connectionPaths(s, graph, pos);
+  const elapsed = performance.now() - t0;
+
+  assert.equal(paths.length, 749);
+  assert.ok(elapsed < 200, `Expected 500-person 25-column connectionPaths to stay under 200 ms, took ${elapsed.toFixed(2)} ms`);
+
+  // Verify clearance and circlePort invariants on a sample of non-dead-end routes
+  let checkedValid = 0;
+  for (const seg of paths) {
+    assert.ok(seg.points.length >= 2);
+    assert.ok(!/NaN|Infinity/.test(seg.d));
+    if (seg.points.length > 2) {
+      checkedValid++;
+      const isChild = seg.child !== null;
+      const personId = isChild ? seg.child : seg.id.split(':parent:')[1];
+      const card = pos.get(personId);
+      const pts = isChild ? [...seg.points].reverse() : seg.points;
+      const port = expectedCirclePort(card, pts[1]);
+      assert.ok(Math.hypot(pts[0][0] - port[0], pts[0][1] - port[1]) < 1e-9);
+      const start = [card.x + card.width / 2, card.y + card.height / 2];
+      const fullPts = [start, ...pts.slice(1)];
+      for (let i = 1; i < fullPts.length; i++) {
+        for (const p of graph.people) {
+          if (p.id === personId) continue;
+          assert.equal(
+            hitsClearance(fullPts[i - 1][0], fullPts[i - 1][1], fullPts[i][0], fullPts[i][1], pos.get(p.id)),
+            false,
+            `route ${seg.id} segment ${i} hit ${p.id}`,
+          );
+        }
+      }
+    }
+  }
+  assert.ok(checkedValid > 100, `expected >100 multi-segment routed paths, got ${checkedValid}`);
+});
