@@ -153,7 +153,7 @@ export async function writeChangeset(db, treeId, expectedSeq, userId, message, r
 }
 
 // Changesets with seq > after, each with its revisions as ops.
-export async function changesets(db, treeId, after, limit) {
+async function fetchChangesets(db, treeId, after, limit, parseData) {
   const { results: sets } = await db.prepare(
     `SELECT c.seq, c.user_id, u.name AS user_name, c.message, c.created_at
      FROM changeset c JOIN users u ON u.id = c.user_id WHERE c.tree_id = ? AND c.seq > ? ORDER BY c.seq LIMIT ?`,
@@ -164,10 +164,18 @@ export async function changesets(db, treeId, after, limit) {
   ).bind(treeId, sets[0].seq, sets[sets.length - 1].seq).all();
   const bySeq = new Map(sets.map((c) => [c.seq, { ...c, ops: [] }]));
   for (const r of revs) {
-    const { seq, ...op } = parse(r);
+    const { seq, ...op } = parseData ? parse(r) : r;
     bySeq.get(seq).ops.push(op);
   }
   return [...bySeq.values()];
+}
+
+export function changesets(db, treeId, after, limit) {
+  return fetchChangesets(db, treeId, after, limit, true);
+}
+
+export function changesetsRaw(db, treeId, after, limit) {
+  return fetchChangesets(db, treeId, after, limit, false);
 }
 
 // Comments

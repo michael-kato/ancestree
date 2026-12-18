@@ -374,8 +374,8 @@ function isAttributeOnlyPersonEdit(index, revs) {
   });
 }
 
-// Singleton Cloudflare Durable Object per tree (`human`) that serializes commits and comment
-// sequence allocations while validating commits against a warm in-memory ValidationIndex.
+// Singleton Cloudflare Durable Object per tree (`human`) that serializes commits
+// while validating them against a warm in-memory ValidationIndex.
 export class TreeCoordinator {
   #index = null;
   #treeId = null;
@@ -471,24 +471,6 @@ export class TreeCoordinator {
     });
   }
 
-  addComment({ treeId, note }) {
-    return this.#serialize(async () => {
-      await S.addComment(this.env.DB, treeId, note);
-    });
-  }
-
-  editComment({ treeId, id, body, now }) {
-    return this.#serialize(async () => {
-      await S.editComment(this.env.DB, treeId, id, body, now);
-    });
-  }
-
-  deleteComment({ treeId, id, now }) {
-    return this.#serialize(async () => {
-      await S.deleteComment(this.env.DB, treeId, id, now);
-    });
-  }
-
   async fetch(req) {
     const url = new URL(req.url);
     try {
@@ -497,18 +479,6 @@ export class TreeCoordinator {
         const result = await this.commit(body);
         if (!result) return json({ error: 'The tree is busy. Try again in a moment.' }, 503);
         return json(result, 201);
-      }
-      if (req.method === 'POST' && url.pathname === '/comments') {
-        await this.addComment(body);
-        return json({ ok: true }, 201);
-      }
-      if (req.method === 'PATCH' && url.pathname === '/comments') {
-        await this.editComment(body);
-        return json({ ok: true }, 200);
-      }
-      if (req.method === 'DELETE' && url.pathname === '/comments') {
-        await this.deleteComment(body);
-        return json({ ok: true }, 200);
       }
       return json({ error: 'Not found' }, 404);
     } catch (e) {

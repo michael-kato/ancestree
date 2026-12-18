@@ -243,3 +243,28 @@ test('writeChangeset accepts raw JSON strings in r.data without double-encoding'
   assert.equal(parsed.given, 'Ada');
   assert.equal(parsed.notes, 'Preserved raw JSON');
 });
+
+test('changesetsRaw keeps raw JSON revision data and preserves zero-revision changesets', async () => {
+  const db = database();
+  await register(db, 'alice');
+  const create = T.validate(T.emptyState(), [
+    { id: 'p1', kind: 'person', base_rev: 0, data: { given: 'Ada', surname: 'Lovelace', notes: 'Line 1\n"Quoted"' } },
+  ], 'alice');
+  assert.equal(await S.writeChangeset(db, 'human', 0, 'alice', 'Create Ada', create, 100), 1);
+  // Seed a changeset with zero revisions to verify empty ops preservation.
+  db.sqlite.prepare("INSERT INTO changeset (tree_id, seq, user_id, message, created_at) VALUES ('human', 2, 'alice', 'Empty', 200)").run();
+  db.sqlite.prepare("UPDATE tree SET seq = 2 WHERE id = 'human'").run();
+
+  const parsed = await S.changesets(db, 'human', 0, 500);
+  const raw = await S.changesetsRaw(db, 'human', 0, 500);
+  assert.equal(raw.length, 2);
+  assert.equal(typeof raw[0].ops[0].data, 'string');
+  assert.equal(typeof parsed[0].ops[0].data, 'object');
+  assert.deepEqual(raw[1].ops, []);
+
+  const reparsed = raw.map((cs) => ({
+    ...cs,
+    ops: cs.ops.map((op) => ({ ...op, data: JSON.parse(op.data) })),
+  }));
+  assert.deepEqual(reparsed, parsed);
+});

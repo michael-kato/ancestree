@@ -31,16 +31,29 @@ export function circlePort(child,from) {
   return [child.x+dx*scale,child.y+dy*scale];
 }
 
-export function familyRoute(junction,child,step,track,nodes) {
+export function familyRoute(junction,child,step,track,nodes,nodeIndex=null,routingIndex=null) {
   const route=sectorRoute(junction,child,step,track),{points}=route;
-  const clear=nodes.every(n=>{
-    const circle={x:n.x,y:n.y,r:n.card.width/2};
-    return points.slice(1).every((p,i)=>{
-      const padding=n.id===child.id&&i===points.length-2?0:CLEARANCE;
-      return segmentClearance(points[i],p,circle)>=padding-1e-7;
+  let clear=true;
+  if(nodeIndex){
+    const lastIdx=points.length-2;
+    for(let i=0;i<=lastIdx;i++){
+      const a=points[i],b=points[i+1];
+      const nearby=nodeIndex.querySegment(a,b,i===lastIdx?child.id:null);
+      for(let j=0;j<nearby.length;j++){
+        if(segmentClearance(a,b,nearby[j])<-1e-7){clear=false;break;}
+      }
+      if(!clear)break;
+    }
+  }else{
+    clear=nodes.every(n=>{
+      const circle={x:n.x,y:n.y,r:n.card.width/2};
+      return points.slice(1).every((p,i)=>{
+        const padding=n.id===child.id&&i===points.length-2?0:CLEARANCE;
+        return segmentClearance(points[i],p,circle)>=padding-1e-7;
+      });
     });
-  });
-  return clear?route:{normal:route.normal,points:routeChild(junction,route.normal,child,nodes,CLEARANCE,Boolean(child.packed&&junction.normal))};
+  }
+  return clear?route:{normal:route.normal,points:routeChild(junction,route.normal,child,nodes,CLEARANCE,Boolean(child.packed&&junction.normal),routingIndex)};
 }
 
 function sampleTurn(t,startAngle,turn,startRadius,radialChange) {
@@ -80,15 +93,15 @@ function tangentSegment(previous,next) {
   return [polar(previous.angle,previous.radius),a,b,polar(next.angle,next.radius)];
 }
 
-function turnFinish(origin,direction,siblings,nodes) {
+function turnFinish(origin,direction,siblings,nodes,maxHalfWidth=null) {
   const sameSide=siblings.filter(person=>person.depth&&Math.sign(person.radius-origin)===direction);
   return Math.min(...sameSide.map(person=>{
-    const clearance=Math.max(...nodes.filter(n=>n.radius===person.radius).map(n=>n.card.width/2))+36;
-    return Math.abs(person.radius-origin)-clearance;
+    const half=maxHalfWidth?(maxHalfWidth.get(person.radius)??-Infinity):Math.max(...nodes.filter(n=>n.radius===person.radius).map(n=>n.card.width/2));
+    return Math.abs(person.radius-origin)-(half+36);
   }));
 }
 
-export function localFanCurve(route,junction,child,nodes,siblings) {
+export function localFanCurve(route,junction,child,nodes,siblings,nodeIndex=null) {
   const start=[junction.x,junction.y],normal=route.normal;
   const projection=person=>(person.x-start[0])*normal[0]+(person.y-start[1])*normal[1]-person.card.width/2;
   const nearest=Math.min(...siblings.map(projection).filter(distance=>distance>0));
@@ -98,19 +111,20 @@ export function localFanCurve(route,junction,child,nodes,siblings) {
   const end=shift([child.x,child.y],-child.card.width/2);
   const turn=shift(end,nearest-distance);
   const a=shift(start,nearest/2),b=shift(turn,-nearest/2);
-  return clearCubicPath([[start,a,b,turn],[turn,end]],nodes,child.id);
+  return clearCubicPath([[start,a,b,turn],[turn,end]],nodes,child.id,nodeIndex);
 }
 
-export function fanCurve(route,junction,child,nodes,siblings) {
+export function fanCurve(route,junction,child,nodes,siblings,nodeIndex=null,maxHalfWidth=null) {
   if(!route.angles||!child.depth)return null;
   const start=route.points[0],end=route.points.at(-1);
   const origin=Math.hypot(...start),direction=Math.sign(child.radius-origin);
   const [angle,targetAngle]=route.angles;
   if(origin>1e-6&&junction.normal)return null;
-  const departure=Math.max(64,...nodes.filter(n=>n.radius===junction.radius).map(n=>n.card.width/2+36));
+  const maxAtJunction=maxHalfWidth?maxHalfWidth.get(junction.radius):undefined;
+  const departure=maxHalfWidth?(maxAtJunction!==undefined?Math.max(64,maxAtJunction+36):64):Math.max(64,...nodes.filter(n=>n.radius===junction.radius).map(n=>n.card.width/2+36));
   const startRadius=origin+direction*departure;
   const first=polar(angle,startRadius);
-  const change=direction*(turnFinish(origin,direction,siblings,nodes)-departure);
+  const change=direction*(turnFinish(origin,direction,siblings,nodes,maxHalfWidth)-departure);
   if(change*direction<=0)return null;
   const turn=targetAngle-angle;
   const segments=[[start,first]];
@@ -122,5 +136,5 @@ export function fanCurve(route,junction,child,nodes,siblings) {
     previous=next;
   }
   segments.push([polar(previous.angle,previous.radius),end]);
-  return clearCubicPath(segments,nodes,child.id);
+  return clearCubicPath(segments,nodes,child.id,nodeIndex);
 }

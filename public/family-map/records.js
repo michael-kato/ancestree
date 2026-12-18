@@ -115,7 +115,7 @@ export function renderConnectionPanel(container, edge, { state, name, onInspectP
   container.replaceChildren(heading, list);
 }
 
-export function renderRelativesList(list, personId, { state, relations, name, onInspectPerson, doc = document }) {
+export function renderRelativesList(list, personId, { state, relations, name, onInspectPerson, onInspectEdge, doc = document }) {
   for (const [map, role] of [[relations.parents, 'parent'], [relations.partners, 'partner'], [relations.children, 'child']]) {
     for (const relative of map.get(personId) || []) {
       const li = doc.createElement('li');
@@ -123,9 +123,21 @@ export function renderRelativesList(list, personId, { state, relations, name, on
       button.type = 'button';
       button.textContent = name(relative.id);
       button.onclick = () => onInspectPerson(relative.id);
-      const text = doc.createElement('span');
-      text.textContent = relativeSummary(state, relative, role);
-      li.append(button, text);
+      const label = relativeSummary(state, relative, role);
+      const inspectConnection = onInspectEdge ? onInspectEdge(relative.edge, relative) : null;
+      if (inspectConnection) {
+        const edgeButton = doc.createElement('button');
+        edgeButton.type = 'button';
+        edgeButton.className = 'edge-link';
+        edgeButton.textContent = label;
+        edgeButton.setAttribute('aria-label', `Inspect ${label} connection with ${name(relative.id)}`);
+        edgeButton.onclick = inspectConnection;
+        li.append(button, edgeButton);
+      } else {
+        const text = doc.createElement('span');
+        text.textContent = label;
+        li.append(button, text);
+      }
       list.append(li);
     }
   }

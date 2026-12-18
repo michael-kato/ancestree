@@ -1,4 +1,4 @@
-import * as d3 from '../vendor/d3-7.9.0.esm.min.js';
+import * as d3 from '../vendor/d3-custom-7.9.0.esm.min.js';
 import {fromRows,relatives,lifespan} from '../tree.js';
 import {relationshipRings,fullName} from './layout.js';
 import {readMapSettings,mapSettingsUrl} from './settings.js';
@@ -35,9 +35,9 @@ const personIds=new Set(people.map(p=>p.id));
 const defaultPerson=personIds.has('src-jinpachi-kaneko')?'src-jinpachi-kaneko':people[0]?.id;
 const defaults={person:defaultPerson,levels:depthSelect.value};
 let chart,selected,inspectedEdge=null,transform=d3.zoomIdentity;
-const svg=d3.select('svg'),scene=svg.append('g'),extra=scene.append('g'),edges=scene.append('g'),marks=scene.append('g');
+const svg=d3.select('svg'),scene=svg.append('g').style('--zoom-k',1),extra=scene.append('g'),edges=scene.append('g'),marks=scene.append('g');
 const zoom=d3.zoom().scaleExtent([0.005,4]).on('zoom',event=>{
- transform=event.transform;scene.attr('transform',transform);el('zoom').value=`${Math.round(transform.k*100)}%`;
+ transform=event.transform;scene.attr('transform',transform).style('--zoom-k',transform.k);el('zoom').value=`${Math.round(transform.k*100)}%`;
 });
 svg.call(zoom).on('dblclick.zoom',null);
 function describeRecord(id){
@@ -72,11 +72,25 @@ function draw(){
  chart=relationshipRings(state,rootSelect.value,depth,d3,measure);
  const colors=new Map(chart.nodes.map(person=>[person.id,familyColor(person.cohort)]));
  const prevSelected=selected,prevEdgeId=inspectedEdge;
- const paths=bindEdgeAccessibility(
-  edges.selectAll('path').data(chart.links,e=>e.id).join('path').attr('data-ref',e=>e.refs.join(' ')).attr('data-family',e=>e.family||'').attr('data-junction',e=>e.junction?.join(',')||'').attr('data-from',e=>e.source).attr('data-to',e=>e.target).attr('class',e=>`edge ${e.kind==='partner'?'partner':e.type||''}`).style('--edge-color',e=>colors.get(e.target)).attr('d',e=>e.d),
+ const edgeGroups=bindEdgeAccessibility(
+  edges.selectAll('g.edge-group').data(chart.links,e=>e.id).join(enter=>{
+   const group=enter.append('g').attr('class','edge-group');
+   group.append('path').attr('class','edge-hit');
+   group.append('rect').attr('class','edge-hit-target').attr('width',24).attr('height',24);
+   group.append('path').attr('class','edge');
+   group.append('title');
+   return group;
+  }).attr('data-ref',e=>e.refs.join(' ')).attr('data-family',e=>e.family||'').attr('data-junction',e=>e.junction?.join(',')||'').attr('data-from',e=>e.source).attr('data-to',e=>e.target).style('--edge-color',e=>colors.get(e.target)),
   {describe:describeRecord,onInspect:inspectEdge}
  );
- paths.selectAll('title').data(e=>[e.refs.map(describeRecord).join('\n')]).join('title').text(label=>label);
+ edgeGroups.select('path.edge-hit').attr('d',e=>e.d);
+ edgeGroups.select('path.edge').attr('class',e=>`edge ${e.kind==='partner'?'partner':e.type||''}`.trim()).attr('d',e=>e.d);
+ edgeGroups.each(function(){
+  const group=d3.select(this),pathEl=group.select('path.edge').node();
+  const mid=pathEl&&typeof pathEl.getTotalLength==='function'?pathEl.getPointAtLength(pathEl.getTotalLength()/2):{x:0,y:0};
+  group.select('rect.edge-hit-target').attr('x',mid.x-12).attr('y',mid.y-12);
+ });
+ edgeGroups.select('title').text(e=>e.refs.map(describeRecord).join('\n'));
  extra.selectAll('path').data(chart.other,e=>e.id).join('path').attr('data-ref',e=>e.refs.join(' ')).attr('data-family',e=>e.family||'').attr('data-junction',e=>e.junction?.join(',')||'').attr('data-from',e=>e.source).attr('data-to',e=>e.target).attr('class',e=>`context-edge ${e.kind==='parent'?e.type:''}`).style('--edge-color',e=>colors.get(e.target)).attr('d',e=>e.d);
  const groups=marks.selectAll('g.person').data(chart.nodes,n=>n.id).join(enter=>{
   const group=enter.append('g').attr('class','person').attr('role','button').attr('tabindex',0);
@@ -103,12 +117,12 @@ function draw(){
 }
 function clearInspectedEdge(){
  inspectedEdge=null;
- edges.selectAll('path').classed('inspected',false).attr('aria-pressed','false');
+ edges.selectAll('g.edge-group').classed('inspected',false).attr('aria-pressed','false');
  renderConnectionPanel(el('connection'),null,{state,name,onInspectPerson:inspect});
 }
 function inspectEdge(edge){
  inspectedEdge=edge.id;
- edges.selectAll('path').classed('inspected',e=>e.id===edge.id).attr('aria-pressed',e=>e.id===edge.id?'true':'false');
+ edges.selectAll('g.edge-group').classed('inspected',e=>e.id===edge.id).attr('aria-pressed',e=>e.id===edge.id?'true':'false');
  renderConnectionPanel(el('connection'),edge,{state,name,onInspectPerson:inspect});
 }
 function textLines(text,lines,y,step){
@@ -127,14 +141,23 @@ function inspect(id,{preserveEdge=false}={}){
 
  container.append(buttons);
  const list=node('ul');list.className='relatives';
- renderRelativesList(list,id,{state,relations,name,onInspectPerson:inspect});
+ renderRelativesList(list,id,{
+  state,
+  relations,
+  name,
+  onInspectPerson:inspect,
+  onInspectEdge:(ref,relative)=>{
+   const edge=chart.links.find(e=>e.refs.includes(ref)&&(e.target===relative.id||e.source===relative.id))||chart.links.find(e=>e.refs.includes(ref));
+   return edge?()=>inspectEdge(edge):null;
+  }
+ });
  container.append(node('h2','Recorded family'),list);
  const shown=new Set(chart.nodes.map(n=>n.id));
  const notShown=[...(relations.parents.get(id)||[]),...(relations.partners.get(id)||[]),...(relations.children.get(id)||[])].filter(r=>!shown.has(r.id)).length;
  if(notShown){const hint=node('p',`${notShown} relatives listed here are outside the displayed range. Start from this person to explore them.`);hint.className='hint';container.append(hint);}
  marks.selectAll('.person').classed('selected',n=>n.id===id);
  const path=new Set();let current=position;while(current?.parent){path.add(current.ref);current=chart.nodes.find(n=>n.id===current.parent);}
- edges.selectAll('path').classed('active',e=>e.refs.some(ref=>path.has(ref)));
+ edges.selectAll('g.edge-group').classed('active',e=>e.refs.some(ref=>path.has(ref)));
  extra.selectAll('path').classed('active',e=>e.source===id||e.target===id).attr('display',e=>el('context').checked||e.source===id||e.target===id?null:'none');
 }
 rootSelect.onchange=()=>{inspectedEdge=null;selected=rootSelect.value;applySettings();};depthSelect.onchange=applySettings;el('context').onchange=()=>inspect(selected,{preserveEdge:true});

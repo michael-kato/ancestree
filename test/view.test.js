@@ -131,3 +131,64 @@ test('personAriaLabel keeps visible card text contiguously at the start and incl
     'Unknown, No recorded path to Hana Sato',
   );
 });
+
+test('personPickerSignature changes on id, name, or order changes and stays stable otherwise', () => {
+  const people = [
+    { id: 'a', data: { given: 'Ada' } },
+    { id: 'b', data: { given: 'Grace' } },
+  ];
+  const labelOf = (p) => p.data.given;
+  const sig = V.personPickerSignature(people, labelOf);
+  assert.equal(sig, V.personPickerSignature([
+    { id: 'a', data: { given: 'Ada' } },
+    { id: 'b', data: { given: 'Grace' } },
+  ], labelOf));
+  assert.notEqual(sig, V.personPickerSignature([
+    { id: 'a', data: { given: 'Ada Lovelace' } },
+    { id: 'b', data: { given: 'Grace' } },
+  ], labelOf));
+  assert.notEqual(sig, V.personPickerSignature([people[1], people[0]], labelOf));
+  assert.notEqual(sig, V.personPickerSignature([people[0]], labelOf));
+});
+
+test('cardRenderSignature reflects geometry, photo, lock, editability, badge count, and text lines', () => {
+  const baseCard = V.cardLayout('Ada Lovelace', '1815–1852', false, measure);
+  const base = V.cardRenderSignature({ card: baseCard, photo: '', locked: false, editable: true, commentCount: 0 });
+  assert.equal(base, V.cardRenderSignature({ card: { ...baseCard, nameLines: [...baseCard.nameLines], subtitleLines: [...baseCard.subtitleLines] }, photo: '', locked: false, editable: true, commentCount: 0 }));
+  assert.notEqual(base, V.cardRenderSignature({ card: baseCard, photo: 'm1', locked: false, editable: true, commentCount: 0 }));
+  assert.notEqual(base, V.cardRenderSignature({ card: baseCard, photo: '', locked: true, editable: true, commentCount: 0 }));
+  assert.notEqual(base, V.cardRenderSignature({ card: baseCard, photo: '', locked: false, editable: false, commentCount: 0 }));
+  assert.notEqual(base, V.cardRenderSignature({ card: baseCard, photo: '', locked: false, editable: true, commentCount: 2 }));
+  assert.notEqual(base, V.cardRenderSignature({ card: { ...baseCard, width: baseCard.width + 1 }, photo: '', locked: false, editable: true, commentCount: 0 }));
+  assert.notEqual(base, V.cardRenderSignature({ card: { ...baseCard, nameLines: ['Grace Hopper'] }, photo: '', locked: false, editable: true, commentCount: 0 }));
+});
+
+test('edgeRenderSignature reflects path d, child, chosen, and mixed flags', () => {
+  const edge = { d: 'M0,0L10,10', child: 'c1', chosen: false, mixed: false };
+  const sig = V.edgeRenderSignature(edge);
+  assert.equal(sig, V.edgeRenderSignature({ ...edge }));
+  assert.notEqual(sig, V.edgeRenderSignature({ ...edge, d: 'M0,0L20,20' }));
+  assert.notEqual(sig, V.edgeRenderSignature({ ...edge, child: null }));
+  assert.notEqual(sig, V.edgeRenderSignature({ ...edge, chosen: true }));
+  assert.notEqual(sig, V.edgeRenderSignature({ ...edge, mixed: true }));
+});
+
+test('groupThreadComments preserves order and promotes orphan replies in O(C)', () => {
+  const list = [
+    { id: 'r-early', parent_id: 'c2', deleted_at: null },
+    { id: 'c1', parent_id: null, deleted_at: null },
+    { id: 'deleted-parent', parent_id: null, deleted_at: 12345 },
+    { id: 'orphan', parent_id: 'deleted-parent', deleted_at: null },
+    { id: 'r1', parent_id: 'c1', deleted_at: null },
+    { id: 'c2', parent_id: null, deleted_at: null },
+    { id: 'r2', parent_id: 'c1', deleted_at: null },
+    { id: 'deleted-reply', parent_id: 'c1', deleted_at: 99999 },
+    { id: 'missing-parent-orphan', parent_id: 'nonexistent', deleted_at: null },
+  ];
+  const { top, repliesByParent } = V.groupThreadComments(list);
+  assert.deepEqual(top.map((n) => n.id), ['c1', 'orphan', 'c2', 'missing-parent-orphan']);
+  assert.deepEqual((repliesByParent.get('c1') || []).map((n) => n.id), ['r1', 'r2']);
+  assert.deepEqual((repliesByParent.get('c2') || []).map((n) => n.id), ['r-early']);
+  assert.equal(repliesByParent.get('deleted-parent'), undefined);
+});
+

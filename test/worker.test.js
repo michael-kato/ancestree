@@ -725,6 +725,129 @@ test('GET /api/tree?view=map omits comment_counts and person notes with separate
   });
 });
 
+test('GET /api/tree/log edge-caches full 500-changeset pages and bypasses cache for partial or empty pages', async () => {
+  await withMockCaches(async (cache) => {
+    const { DB, request } = await setup();
+    // Seed 520 changesets: seq 1..500 form a full page, seq 501..520 form a partial page.
+    // Include revisions with rich JSON payloads, special characters, deleted tombstones, null created_by, and zero-revision changesets.
+    DB.sqlite.exec('BEGIN');
+    const insertCs = DB.sqlite.prepare("INSERT INTO changeset (tree_id, seq, user_id, message, created_at) VALUES ('human', ?, 'alice', ?, ?)");
+    const insertEntity = DB.sqlite.prepare(
+      "INSERT INTO entity (tree_id, id, kind, rev, data, deleted, created_seq, seq, created_by) VALUES ('human', ?, ?, 1, ?, ?, ?, ?, ?)",
+    );
+    const insertRev = DB.sqlite.prepare(
+      "INSERT INTO revision (tree_id, entity_id, rev, seq, kind, data, deleted) VALUES ('human', ?, 1, ?, ?, ?, ?)",
+    );
+    for (let i = 1; i <= 520; i++) {
+      const msg = i === 2 ? 'Edit with "quotes"\nand \\backslash\\' : `Change ${i}`;
+      insertCs.run(i, msg, i * 1000);
+      // Leave seq 3 with zero revisions to verify empty-ops serialization.
+      if (i !== 3) {
+        const entityId = `p${i}`;
+        const kind = i === 4 ? 'parent' : 'person';
+        const data = i === 4
+          ? JSON.stringify({ parent: 'p1', child: 'p2', type: 'birth' })
+          : JSON.stringify({ given: `Person ${i}`, surname: 'Kato', notes: `Note #${i} with "quotes" & unicode — 日本語` });
+        const deleted = i === 5 ? 1 : 0;
+        const createdBy = i === 6 ? null : 'alice';
+        insertEntity.run(entityId, kind, data, deleted, i, i, createdBy);
+        insertRev.run(entityId, i, kind, data, deleted);
+      }
+    }
+    DB.sqlite.prepare("UPDATE tree SET seq = 520 WHERE id = 'human'").run();
+    DB.sqlite.exec('COMMIT');
+
+    const expectedPage1 = await S.changesets(DB, 'human', 0, 500);
+    const expectedPage2 = await S.changesets(DB, 'human', 500, 500);
+
+    // 1. Cold full-page miss: 3 D1 queries (sharedTree + changeset + revision), populates caches.default via waitUntil.
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+    DB.resetQueries();
+    const miss = await request('/tree/log?after=0', { ctx });
+    assert.equal(miss.status, 200);
+    assert.equal(miss.headers.get('content-type'), 'application/json');
+    assert.equal(miss.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(miss.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(DB.queries, 3);
+    assert.equal(pending.length, 1);
+    await Promise.all(pending);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+
+    const expectedKey = 'https://tree.test/__cache/log/human/0/500';
+    assert.ok(cache.store.has(expectedKey));
+    assert.equal(cache.store.get(expectedKey).headers.get('cache-control'), 'public, max-age=31536000, immutable');
+
+    const missBody = await miss.json();
+    assert.equal(missBody.more, true);
+    assert.deepEqual(missBody.changesets, expectedPage1);
+
+    // 2. Warm edge cache hit (second visitor): 1 D1 query (sharedTree only), identical JSON and headers.
+    DB.resetQueries();
+    const hit = await request('/tree/log?after=0', { ctx });
+    assert.equal(hit.status, 200);
+    assert.equal(hit.headers.get('content-type'), 'application/json');
+    assert.equal(hit.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(hit.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(DB.queries, 1);
+    assert.equal(cache.stats.hits, 1);
+    assert.equal(cache.stats.puts, 1);
+    assert.deepEqual(await hit.json(), missBody);
+
+    // 3. Partial page (cursor + PAGE > tree.seq): skips cache.match and never writes to caches.default, returns no-store.
+    pending.length = 0;
+    DB.resetQueries();
+    const partial = await request('/tree/log?after=500', { ctx });
+    assert.equal(partial.status, 200);
+    assert.equal(partial.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(partial.headers.get('cache-control'), 'no-store');
+    assert.equal(DB.queries, 3);
+    assert.equal(pending.length, 0);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    const partialBody = await partial.json();
+    assert.equal(partialBody.more, false);
+    assert.deepEqual(partialBody.changesets, expectedPage2);
+
+    // 4. Empty short-circuit (cursor >= tree.seq): 1 D1 query, no-store, no cache interaction.
+    DB.resetQueries();
+    const empty = await request('/tree/log?after=520', { ctx });
+    assert.equal(empty.status, 200);
+    assert.equal(empty.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(empty.headers.get('cache-control'), 'no-store');
+    assert.equal(DB.queries, 1);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    assert.deepEqual(await empty.json(), { changesets: [], more: false });
+
+    // 5. GET /api/tree/changes raw output matches S.changesets, keeps no-store, and never touches caches.default.
+    const changesRes = await request('/tree/changes?since=0&comment_since=0', { ctx });
+    assert.equal(changesRes.status, 200);
+    assert.equal(changesRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(changesRes.headers.get('cache-control'), 'no-store');
+    assert.equal(cache.stats.hits, 1);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    const changesBody = await changesRes.json();
+    assert.deepEqual(changesBody.changesets, expectedPage1);
+    assert.equal(changesBody.next, 500);
+    assert.equal(changesBody.next_comment, 0);
+    assert.equal(changesBody.more, true);
+
+    // 6. Sparse seq gap where cursor + PAGE <= tree.seq but fewer than PAGE rows exist: never cached, returns no-store.
+    DB.sqlite.prepare("UPDATE tree SET seq = 1500 WHERE id = 'human'").run();
+    pending.length = 0;
+    const sparse = await request('/tree/log?after=500', { ctx });
+    assert.equal(sparse.status, 200);
+    assert.equal(sparse.headers.get('cache-control'), 'no-store');
+    assert.equal(pending.length, 0);
+    assert.equal(cache.stats.puts, 1);
+    assert.equal(cache.store.has('https://tree.test/__cache/log/human/500/500'), false);
+    assert.deepEqual(await sparse.json(), { changesets: expectedPage2, more: false });
+  });
+});
+
 test('undoing a deletion and restoring a replay frame succeed after loading a live-only snapshot', async () => {
   const { request } = await setup();
   // Step 1: add a, b, and parent link a -> b.
@@ -869,6 +992,255 @@ test('getMedia forces attachment disposition for legacy non-image objects', asyn
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(res.headers.get('content-security-policy'), 'sandbox');
   }
+});
+
+function countingMedia() {
+  const objects = new Map();
+  let gets = 0;
+  return {
+    get gets() { return gets; },
+    resetGets() { gets = 0; },
+    objects,
+    async put(key, body, options = {}) {
+      const httpEtag = 'httpEtag' in options ? options.httpEtag : `"${key}"`;
+      objects.set(key, { body: new Uint8Array(body), httpMetadata: options.httpMetadata || {}, httpEtag });
+    },
+    async get(key) {
+      gets++;
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return { ...entry, body: entry.body instanceof ReadableStream ? entry.body : new Uint8Array(entry.body) };
+    },
+  };
+}
+
+test('GET /api/tree/media/:id caches public immutable responses at the edge and returns 304 on ETag match', async () => {
+  await withMockCaches(async (cache) => {
+    const media = countingMedia();
+    const { DB, request } = await setup({ media });
+    const [contentType, rawBody] = VALID_IMAGES[1]; // image/png
+    const upload = await request('/tree/media', { user: 'alice', method: 'POST', contentType, rawBody });
+    assert.equal(upload.status, 201);
+    const { media: uploaded } = await upload.json();
+
+    // 1. Cold miss: 1 D1 query, 1 R2 read, populates caches.default via waitUntil.
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+    DB.resetQueries();
+    media.resetGets();
+    const miss = await request(`/tree/media/${uploaded.id}`, { ctx });
+    assert.equal(miss.status, 200);
+    assert.equal(miss.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(miss.headers.get('content-type'), contentType);
+    assert.equal(miss.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(miss.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(miss.headers.get('content-disposition'), null);
+    const etag = miss.headers.get('etag');
+    assert.ok(etag, 'expected ETag header on media response');
+    assert.deepEqual(new Uint8Array(await miss.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 1);
+    assert.equal(media.gets, 1);
+    assert.equal(pending.length, 1);
+    await Promise.all(pending);
+    assert.equal(cache.stats.misses, 1);
+    assert.equal(cache.stats.puts, 1);
+    assert.ok(cache.store.has(`https://tree.test/__cache/media/human/${uploaded.id}`));
+
+    // 2. Warm hit: 0 D1 queries, 0 R2 reads, preserves body and headers.
+    DB.resetQueries();
+    media.resetGets();
+    const hit = await request(`/tree/media/${uploaded.id}`, { ctx });
+    assert.equal(hit.status, 200);
+    assert.equal(hit.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(hit.headers.get('etag'), etag);
+    assert.equal(hit.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(hit.headers.get('content-security-policy'), 'sandbox');
+    assert.deepEqual(new Uint8Array(await hit.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+    assert.equal(cache.stats.hits, 1);
+
+    // 3. Matching If-None-Match (strong, weak, and *) on warm hit: 304 with 0 bytes, 0 D1, 0 R2.
+    for (const inm of [etag, `W/${etag}`, `"other", W/${etag}`, '*']) {
+      DB.resetQueries();
+      media.resetGets();
+      const notModified = await request(`/tree/media/${uploaded.id}`, { headers: { 'if-none-match': inm }, ctx });
+      assert.equal(notModified.status, 304, `expected 304 for If-None-Match: ${inm}`);
+      assert.equal(notModified.headers.get('etag'), etag);
+      assert.equal(notModified.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+      assert.equal(notModified.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(notModified.headers.get('content-security-policy'), 'sandbox');
+      assert.equal((await notModified.arrayBuffer()).byteLength, 0);
+      assert.equal(DB.queries, 0);
+      assert.equal(media.gets, 0);
+    }
+
+    // 4. Non-matching If-None-Match on warm hit returns 200 from cache.
+    DB.resetQueries();
+    media.resetGets();
+    const mismatch = await request(`/tree/media/${uploaded.id}`, { headers: { 'if-none-match': '"different"' }, ctx });
+    assert.equal(mismatch.status, 200);
+    assert.deepEqual(new Uint8Array(await mismatch.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+
+    // 5. Legacy non-image object preserves attachment disposition on cold miss, warm hit, and 304,
+    //    and resolves pre-migration storage_key paths.
+    const legacyKey = 'trees/old-tree-42/media/legacy-doc';
+    await media.put(legacyKey, new TextEncoder().encode('%PDF-1.4'), { httpMetadata: { contentType: 'application/pdf' } });
+    DB.sqlite.prepare(
+      'INSERT INTO media (tree_id, id, entity_id, content_type, bytes, uploaded_by, created_at, storage_key) VALUES (?, ?, NULL, ?, ?, ?, 0, ?)',
+    ).run('human', 'legacy-doc', 'application/pdf', 8, 'alice', legacyKey);
+
+    DB.resetQueries();
+    media.resetGets();
+    const legacyMiss = await request('/tree/media/legacy-doc'); // no ctx -> awaits cache.put directly
+    assert.equal(legacyMiss.status, 200);
+    assert.equal(legacyMiss.headers.get('content-disposition'), 'attachment');
+    assert.equal(legacyMiss.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(DB.queries, 1);
+    assert.equal(media.gets, 1);
+    const legacyEtag = legacyMiss.headers.get('etag');
+
+    DB.resetQueries();
+    media.resetGets();
+    const legacyHit = await request('/tree/media/legacy-doc');
+    assert.equal(legacyHit.status, 200);
+    assert.equal(legacyHit.headers.get('content-disposition'), 'attachment');
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+
+    DB.resetQueries();
+    media.resetGets();
+    const legacy304 = await request('/tree/media/legacy-doc', { headers: { 'if-none-match': legacyEtag } });
+    assert.equal(legacy304.status, 304);
+    assert.equal(legacy304.headers.get('content-disposition'), 'attachment');
+    assert.equal((await legacy304.arrayBuffer()).byteLength, 0);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+  });
+});
+
+test('GET /api/tree/media/:id handles cold-miss 304 caching, stream cancellation, missing ETag, and uncached 400/404', async () => {
+  await withMockCaches(async (cache) => {
+    const media = countingMedia();
+    const { DB, request } = await setup({ media });
+    const [contentType, rawBody] = VALID_IMAGES[0]; // image/jpeg
+    const upload = await request('/tree/media', { user: 'alice', method: 'POST', contentType, rawBody });
+    const { media: uploaded } = await upload.json();
+    const expectedEtag = `"trees/human/media/${uploaded.id}"`;
+
+    // 1. Cold miss with matching If-None-Match returns 304 and populates edge cache with 200 response.
+    const pending = [];
+    const ctx = { waitUntil: (p) => pending.push(p) };
+    DB.resetQueries();
+    media.resetGets();
+    const cold304 = await request(`/tree/media/${uploaded.id}`, {
+      headers: { 'if-none-match': expectedEtag },
+      ctx,
+    });
+    assert.equal(cold304.status, 304);
+    assert.equal(cold304.headers.get('etag'), expectedEtag);
+    assert.equal((await cold304.arrayBuffer()).byteLength, 0);
+    assert.equal(DB.queries, 1);
+    assert.equal(media.gets, 1);
+    await Promise.all(pending);
+    assert.equal(cache.stats.puts, 1);
+
+    // Subsequent warm request without If-None-Match receives full 200 from edge cache with 0 origin calls.
+    DB.resetQueries();
+    media.resetGets();
+    const warm200 = await request(`/tree/media/${uploaded.id}`, { ctx });
+    assert.equal(warm200.status, 200);
+    assert.deepEqual(new Uint8Array(await warm200.arrayBuffer()), rawBody);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+
+    // 2. Invalid IDs (400) and missing objects (404) are never cached.
+    const putsBefore = cache.stats.puts;
+    DB.resetQueries();
+    media.resetGets();
+    const badId = await request('/tree/media/invalid!id');
+    assert.equal(badId.status, 400);
+    assert.equal(DB.queries, 0);
+    assert.equal(media.gets, 0);
+    assert.equal(cache.stats.puts, putsBefore);
+
+    const missing = await request('/tree/media/does-not-exist');
+    assert.equal(missing.status, 404);
+    assert.equal(cache.stats.puts, putsBefore);
+
+    // 3. Object without httpEtag does not emit etag or falsely match If-None-Match.
+    const noEtagKey = 'trees/human/media/no-etag-img';
+    await media.put(noEtagKey, rawBody, { httpMetadata: { contentType }, httpEtag: undefined });
+    DB.sqlite.prepare(
+      'INSERT INTO media (tree_id, id, entity_id, content_type, bytes, uploaded_by, created_at, storage_key) VALUES (?, ?, NULL, ?, ?, ?, 0, ?)',
+    ).run('human', 'no-etag-img', contentType, rawBody.byteLength, 'alice', noEtagKey);
+
+    const noEtagMiss = await request('/tree/media/no-etag-img', { headers: { 'if-none-match': '*' } });
+    assert.equal(noEtagMiss.status, 200);
+    assert.equal(noEtagMiss.headers.get('etag'), null);
+    assert.deepEqual(new Uint8Array(await noEtagMiss.arrayBuffer()), rawBody);
+
+    const noEtagWarm = await request('/tree/media/no-etag-img', { headers: { 'if-none-match': '*' } });
+    assert.equal(noEtagWarm.status, 200);
+    assert.equal(noEtagWarm.headers.get('etag'), null);
+  });
+
+  // 4. Without caches.default, cold-miss 304 cancels the unread ReadableStream body.
+  const media = countingMedia();
+  const { DB, request } = await setup({ media });
+  const { stream, stats } = countingStream(1024, 256);
+  const streamKey = 'trees/human/media/stream-304';
+  media.objects.set(streamKey, {
+    body: stream,
+    httpMetadata: { contentType: 'image/png' },
+    httpEtag: '"stream-etag"',
+  });
+  DB.sqlite.prepare(
+    'INSERT INTO media (tree_id, id, entity_id, content_type, bytes, uploaded_by, created_at, storage_key) VALUES (?, ?, NULL, ?, ?, ?, 0, ?)',
+  ).run('human', 'stream-304', 'image/png', 1024, 'alice', streamKey);
+
+  const res = await request('/tree/media/stream-304', { headers: { 'if-none-match': '"stream-etag"' } });
+  assert.equal(res.status, 304);
+  assert.equal((await res.arrayBuffer()).byteLength, 0);
+  assert.equal(stats().cancelled, true);
+});
+
+test('repeated cold-visitor portrait loads run 1 D1 query and 1 R2 read per portrait with edge caching', async () => {
+  await withMockCaches(async (cache) => {
+    const media = countingMedia();
+    const { DB, request } = await setup({ media });
+    const [contentType, rawBody] = VALID_IMAGES[1];
+    const portraitCount = 50;
+    const visitors = 5;
+    const ids = [];
+    for (let i = 0; i < portraitCount; i++) {
+      const upload = await request('/tree/media', { user: 'alice', method: 'POST', contentType, rawBody });
+      assert.equal(upload.status, 201);
+      ids.push((await upload.json()).media.id);
+    }
+
+    DB.resetQueries();
+    media.resetGets();
+    for (let v = 0; v < visitors; v++) {
+      const pending = [];
+      const ctx = { waitUntil: (p) => pending.push(p) };
+      for (const id of ids) {
+        const res = await request(`/tree/media/${id}`, { ctx });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+        await res.arrayBuffer();
+      }
+      await Promise.all(pending);
+    }
+
+    assert.equal(DB.queries, portraitCount);
+    assert.equal(media.gets, portraitCount);
+    assert.equal(cache.stats.misses, portraitCount);
+    assert.equal(cache.stats.puts, portraitCount);
+    assert.equal(cache.stats.hits, portraitCount * (visitors - 1));
+  });
 });
 
 function countingStream(totalBytes, chunkSize = 65536, { prefix = '', suffix = '', fill = 0x61 } = {}) {
@@ -1086,19 +1458,46 @@ test('json API responses include x-content-type-options nosniff and default no-s
   }
 });
 
-test('static assets define security headers and vendor D3 locally', () => {
+test('static assets define security headers, immutable vendor caching, and tree-shaken D3 subset', async () => {
   const headers = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8');
   assert.match(headers, /^\s*Content-Security-Policy:\s*.+$/m);
   assert.match(headers, /^\s*X-Content-Type-Options:\s*nosniff$/m);
   assert.match(headers, /^\s*Referrer-Policy:\s*no-referrer$/m);
   assert.match(headers, /^\s*X-Frame-Options:\s*DENY$/m);
+  assert.match(headers, /^\/vendor\/\*\r?\n\s+Cache-Control:\s*public, max-age=31536000, immutable$/m);
 
   const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   const mapJs = readFileSync(new URL('../public/family-map/map.js', import.meta.url), 'utf8');
   assert.doesNotMatch(appJs, /cdn\.jsdelivr\.net/);
   assert.doesNotMatch(mapJs, /cdn\.jsdelivr\.net/);
-  assert.match(appJs, /import \* as d3 from '\.\/vendor\/d3-7\.9\.0\.esm\.min\.js';/);
-  assert.match(mapJs, /import \* as d3 from '\.\.\/vendor\/d3-7\.9\.0\.esm\.min\.js';/);
-  assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.esm.min.js', import.meta.url)), true);
+  assert.match(appJs, /import \* as d3 from '\.\/vendor\/d3-custom-7\.9\.0\.esm\.min\.js';/);
+  assert.match(mapJs, /import \* as d3 from '\.\.\/vendor\/d3-custom-7\.9\.0\.esm\.min\.js';/);
+
+  const d3SubsetUrl = new URL('../public/vendor/d3-custom-7.9.0.esm.min.js', import.meta.url);
+  assert.equal(existsSync(d3SubsetUrl), true);
   assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.LICENSE.txt', import.meta.url)), true);
+  assert.equal(existsSync(new URL('../public/vendor/d3-7.9.0.esm.min.js', import.meta.url)), false);
+
+  const rawBytes = readFileSync(d3SubsetUrl).byteLength;
+  assert.ok(rawBytes < 100_000, `expected tree-shaken D3 subset under 100 KiB, got ${rawBytes} bytes`);
+
+  const d3 = await import(d3SubsetUrl.href);
+  assert.deepEqual(Object.keys(d3).sort(), [
+    'create',
+    'drag',
+    'easeCubicInOut',
+    'forceCollide',
+    'forceLink',
+    'forceManyBody',
+    'forceSimulation',
+    'forceX',
+    'forceY',
+    'hierarchy',
+    'select',
+    'transition',
+    'zoom',
+    'zoomIdentity',
+    'zoomTransform',
+  ]);
+  assert.equal(typeof d3.select({}).transition, 'function', 'd3-transition must register selection.prototype.transition');
 });
