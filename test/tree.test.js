@@ -125,6 +125,109 @@ test('relationshipDistances visits parents, children, then partners in order and
   assert.equal(T.relationshipDistances(graph, 'e1').size, 0);
 });
 
+test('relationshipDistances reuses cached CSR graph across calls and invalidates on apply', () => {
+  const edge = (id, kind, data) => ({ id, kind, rev: 1, deleted: 0, data });
+  const gone = { ...person('gone'), deleted: 1 };
+  const initial = state(
+    person('a'), person('b'), person('c'), person('d'), gone,
+    edge('ab', 'parent', { parent: 'a', child: 'b', type: 'birth' }),
+    edge('bc', 'parent', { parent: 'b', child: 'c', type: 'birth' }),
+    edge('cd', 'partner', { a: 'c', b: 'd', type: 'married' }),
+  );
+
+  let scans = 0;
+  const origValues = initial.entities.values.bind(initial.entities);
+  initial.entities.values = () => {
+    scans++;
+    return origValues();
+  };
+
+  // Invalid, null, deleted, or non-person focus IDs return immediately without building CSR.
+  assert.equal(T.relationshipDistances(initial, 'missing').size, 0);
+  assert.equal(T.relationshipDistances(initial, null).size, 0);
+  assert.equal(T.relationshipDistances(initial, 'gone').size, 0);
+  assert.equal(T.relationshipDistances(initial, 'ab').size, 0);
+  assert.equal(scans, 0);
+
+  // First valid call populates the CSR cache.
+  const fromA1 = T.relationshipDistances(initial, 'a');
+  assert.equal(fromA1 instanceof Map, true);
+  assert.deepEqual([...fromA1], [['a', 0], ['b', 1], ['c', 2], ['d', 3]]);
+  const scansAfterBuild = scans;
+  assert.equal(scansAfterBuild > 0, true);
+
+  // Subsequent calls reuse the cached CSR graph and return fresh Map instances.
+  const fromA2 = T.relationshipDistances(initial, 'a');
+  const fromD = T.relationshipDistances(initial, 'd');
+  assert.notStrictEqual(fromA1, fromA2);
+  assert.deepEqual([...fromA2], [['a', 0], ['b', 1], ['c', 2], ['d', 3]]);
+  assert.deepEqual([...fromD], [['d', 0], ['c', 1], ['b', 2], ['a', 3]]);
+  assert.equal(scans, scansAfterBuild);
+
+  // A no-op apply with higher seq preserves state.entities and keeps reusing the cache.
+  const advanced = T.apply(initial, { seq: 5, user_id: 'alice', ops: [] });
+  assert.strictEqual(advanced.entities, initial.entities);
+  assert.deepEqual([...T.relationshipDistances(advanced, 'b')], [['b', 0], ['a', 1], ['c', 1], ['d', 2]]);
+  assert.equal(scans, scansAfterBuild);
+
+  // Adding a shortcut edge via apply invalidates the cache and updates distances.
+  const withShortcut = T.apply(initial, {
+    seq: 2,
+    user_id: 'alice',
+    ops: [{ entity_id: 'ad', kind: 'partner', rev: 1, deleted: 0, data: { a: 'a', b: 'd', type: 'married' } }],
+  });
+  assert.deepEqual([...T.relationshipDistances(withShortcut, 'a')], [['a', 0], ['b', 1], ['d', 1], ['c', 2]]);
+  // Original state remains untouched.
+  assert.deepEqual([...T.relationshipDistances(initial, 'a')], [['a', 0], ['b', 1], ['c', 2], ['d', 3]]);
+
+  // Deleting an edge via apply invalidates the cache and never returns stale distances.
+  const disconnected = T.apply(withShortcut, {
+    seq: 3,
+    user_id: 'alice',
+    ops: [
+      { entity_id: 'bc', kind: 'parent', rev: 2, deleted: 1, data: { parent: 'b', child: 'c', type: 'birth' } },
+      { entity_id: 'ad', kind: 'partner', rev: 2, deleted: 1, data: { a: 'a', b: 'd', type: 'married' } },
+    ],
+  });
+  assert.deepEqual([...T.relationshipDistances(disconnected, 'a')], [['a', 0], ['b', 1]]);
+});
+
+test('relationshipDistances preserves parents, children, then partners iteration order and ignores dangling edges', () => {
+  const edge = (id, kind, data, deleted = 0) => ({ id, kind, rev: 1, deleted, data });
+  const deletedPerson = { ...person('dead'), deleted: 1 };
+  const graph = state(
+    person('focus'), person('p1'), person('p2'), person('c1'), person('c2'),
+    person('m1'), person('m2'), person('gp1'), person('gc1'), person('mp1'), deletedPerson,
+    // Interleave partner, child, and parent edges in state.entities order
+    edge('em1', 'partner', { a: 'focus', b: 'm1', type: 'married' }),
+    edge('ec1', 'parent', { parent: 'focus', child: 'c1', type: 'birth' }),
+    edge('ep1', 'parent', { parent: 'p1', child: 'focus', type: 'birth' }),
+    edge('em2', 'partner', { a: 'm2', b: 'focus', type: 'partner' }),
+    edge('ec2', 'parent', { parent: 'focus', child: 'c2', type: 'adoptive' }),
+    edge('ep2', 'parent', { parent: 'p2', child: 'focus', type: 'birth' }),
+    // Second-hop edges
+    edge('emp1', 'partner', { a: 'm1', b: 'mp1', type: 'married' }),
+    edge('egc1', 'parent', { parent: 'c1', child: 'gc1', type: 'birth' }),
+    edge('egp1', 'parent', { parent: 'gp1', child: 'p1', type: 'birth' }),
+    // Deleted edge and edges referencing deleted or missing people must be ignored
+    edge('edel', 'partner', { a: 'focus', b: 'gp1', type: 'married' }, 1),
+    edge('edead', 'parent', { parent: 'focus', child: 'dead', type: 'birth' }),
+    edge('emiss', 'partner', { a: 'focus', b: 'ghost', type: 'married' }),
+  );
+  assert.deepEqual([...T.relationshipDistances(graph, 'focus')], [
+    ['focus', 0],
+    ['p1', 1],
+    ['p2', 1],
+    ['c1', 1],
+    ['c2', 1],
+    ['m1', 1],
+    ['m2', 1],
+    ['gp1', 2],
+    ['gc1', 2],
+    ['mp1', 2],
+  ]);
+});
+
 test('no-op edits are rejected and stale edits cannot replace newer data', () => {
   const [r] = T.validate(state(), [{ id: 'a', kind: 'person', base_rev: 0, data: { given: 'A' } }], 'alice');
   const current = T.apply(state(), { seq: 2, user_id: 'alice', ops: [r] });

@@ -21,9 +21,27 @@ function hull(points) {
 }
 
 function outside(polygon,circle) {
-  const point=[circle.x,circle.y];
-  if(polygon.length>2&&polygon.every((p,i)=>cross(p,polygon[(i+1)%polygon.length],point)>=-EPS))return false;
-  return polygon.every((p,i)=>segmentClearance(p,polygon[(i+1)%polygon.length],circle)>=-EPS);
+  const len=polygon.length,cx=circle.x,cy=circle.y,r=circle.r;
+  if(len>2){
+    let inside=true;
+    for(let i=0;i<len;i++){
+      const a=polygon[i],b=polygon[i+1===len?0:i+1];
+      if((b[0]-a[0])*(cy-a[1])-(b[1]-a[1])*(cx-a[0])<-EPS){inside=false;break;}
+    }
+    if(inside)return false;
+  }
+  const limit=r-EPS;
+  const limitSq=limit>0?limit*limit:0;
+  for(let i=0;i<len;i++){
+    const a=polygon[i],b=polygon[i+1===len?0:i+1];
+    const dx=b[0]-a[0],dy=b[1]-a[1];
+    const len2=dx*dx+dy*dy;
+    let t=len2?((cx-a[0])*dx+(cy-a[1])*dy)/len2:0;
+    if(t<0)t=0;else if(t>1)t=1;
+    const px=a[0]+t*dx-cx,py=a[1]+t*dy-cy;
+    if(px*px+py*py<limitSq)return false;
+  }
+  return true;
 }
 
 function split(controls) {
@@ -42,7 +60,7 @@ function split(controls) {
   return [left,right];
 }
 
-function curveClear(controls,circles,depth=0,nodeIndex=null,target=null) {
+function curveClear(controls,circles,depth=0,nodeIndex=null,target=null,extraCircle=null) {
   if(depth===0&&nodeIndex){
     let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
     for(let i=0;i<controls.length;i++){
@@ -52,18 +70,47 @@ function curveClear(controls,circles,depth=0,nodeIndex=null,target=null) {
       if(y<minY)minY=y;
       if(y>maxY)maxY=y;
     }
-    circles=nodeIndex.queryCircles(minX-EPS,minY-EPS,maxX+EPS,maxY+EPS,target);
+    const qMinX=minX-EPS,qMinY=minY-EPS,qMaxX=maxX+EPS,qMaxY=maxY+EPS;
+    circles=nodeIndex.queryCircles(qMinX,qMinY,qMaxX,qMaxY,target);
+    if(extraCircle&&extraCircle.x+extraCircle.r>=qMinX&&extraCircle.x-extraCircle.r<=qMaxX&&extraCircle.y+extraCircle.r>=qMinY&&extraCircle.y-extraCircle.r<=qMaxY){
+      circles.push(extraCircle);
+    }
     if(!circles.length)return true;
   }
   const start=controls[0],end=controls[controls.length-1];
+  const sx=start[0],sy=start[1],ex=end[0],ey=end[1];
+  if(controls.length===2){
+    const dx=ex-sx,dy=ey-sy,len2=dx*dx+dy*dy;
+    for(let i=0;i<circles.length;i++){
+      const c=circles[i],limit=c.r-EPS;
+      if(limit<=0)continue;
+      let t=len2?((c.x-sx)*dx+(c.y-sy)*dy)/len2:0;
+      if(t<0)t=0;else if(t>1)t=1;
+      const px=sx+t*dx-c.x,py=sy+t*dy-c.y;
+      if(px*px+py*py<limit*limit)return false;
+    }
+    return true;
+  }
+  for(let i=0;i<circles.length;i++){
+    const c=circles[i],limit=c.r-EPS;
+    if(limit<=0)continue;
+    const limitSq=limit*limit;
+    const d0x=sx-c.x,d0y=sy-c.y,d1x=ex-c.x,d1y=ey-c.y;
+    if(d0x*d0x+d0y*d0y<limitSq||d1x*d1x+d1y*d1y<limitSq)return false;
+  }
+  const polygon=hull(controls);
+  let blocked=null;
   for(let i=0;i<circles.length;i++){
     const c=circles[i];
-    if(Math.hypot(start[0]-c.x,start[1]-c.y)-c.r<-EPS||Math.hypot(end[0]-c.x,end[1]-c.y)-c.r<-EPS)return false;
+    if(!outside(polygon,c)){
+      if(!blocked)blocked=[];
+      blocked.push(c);
+    }
   }
-  const polygon=hull(controls),blocked=circles.filter(c=>!outside(polygon,c));
-  if(!blocked.length)return true;
+  if(!blocked)return true;
   if(depth===10)return false;
-  return split(controls).every(part=>curveClear(part,blocked,depth+1));
+  const parts=split(controls);
+  return curveClear(parts[0],blocked,depth+1)&&curveClear(parts[1],blocked,depth+1);
 }
 
 function protectedCircles(nodes,incident) {
@@ -108,12 +155,13 @@ function cubicPath(points,band,isClear) {
   }
 }
 
-export function bezierPath(points,nodes=[],incident=[],band) {
+export function bezierPath(points,nodes=[],incident=[],band,nodeIndex=null) {
   const clean=points.filter((p,i)=>!i||distance(p,points[i-1])>EPS);
   if(clean.length<2)return roundedPath(clean);
-  const circles=protectedCircles(nodes,incident);
-  if(band?.inner>28)circles.push({x:0,y:0,r:band.inner});
-  const isClear=controls=>(!band||controls.every(p=>Math.hypot(...p)<=band.outer+EPS))&&curveClear(controls,circles);
+  const extraCircle=band?.inner>28?{x:0,y:0,r:band.inner}:null;
+  const circles=nodeIndex?null:protectedCircles(nodes,incident);
+  if(!nodeIndex&&extraCircle)circles.push(extraCircle);
+  const isClear=controls=>(!band||controls.every(p=>Math.hypot(...p)<=band.outer+EPS))&&curveClear(controls,circles,0,nodeIndex,incident,extraCircle);
   const cubic=cubicPath(clean,band,isClear);
   return cubic||smoothGuide(clean,isClear);
 }
